@@ -684,11 +684,11 @@ fn parameter_queues_are_enumerated_once_and_keep_the_first_duplicate() {
     #[repr(C)]
     struct Queues {
         table: &'static ParameterChangesVTable,
-        entries: [This; 6],
+        entries: [This; 8],
         visits: usize,
     }
     unsafe extern "system" fn count(_: This) -> i32 {
-        6
+        8
     }
     unsafe extern "system" fn get(this: This, at: i32) -> This {
         // SAFETY: このテストの配列を逐次読み、列挙回数だけを記録する。
@@ -750,6 +750,15 @@ fn parameter_queues_are_enumerated_once_and_keep_the_first_duplicate() {
         offset: 0,
         value: 0.9,
     };
+    // 2語目の先頭と3語目のPitch Bendも同じブロックで有効にする。
+    let mut damping = TestPoint {
+        id: parameters::IDS[64],
+        ..first
+    };
+    let mut bend = TestPoint {
+        id: parameters::PITCH_BEND_ID,
+        ..first
+    };
     let mut queues = Queues {
         table: &MULTIPLE,
         entries: [
@@ -759,6 +768,8 @@ fn parameter_queues_are_enumerated_once_and_keep_the_first_duplicate() {
             ptr::from_mut(&mut duplicate).cast(),
             ptr::from_mut(&mut later).cast(),
             ptr::from_mut(&mut unknown).cast(),
+            ptr::from_mut(&mut damping).cast(),
+            ptr::from_mut(&mut bend).cast(),
         ],
         visits: 0,
     };
@@ -768,9 +779,13 @@ fn parameter_queues_are_enumerated_once_and_keep_the_first_duplicate() {
     data.input_parameter_changes = ptr::from_mut(&mut queues).cast();
     let mut values = parameters::defaults();
     values[32] = 0.2;
-    let mut points = unsafe { parameters::automation::ParameterPoints::all(&data, &values, 0.5) };
-    assert_eq!(queues.visits, 6);
-    assert_eq!(points[11].value_at(0), 0.4);
-    assert_eq!(points[32].value_at(0), 0.2);
-    assert_eq!(points.iter().filter(|p| p.automated).count(), 1);
+    let mut automation =
+        unsafe { parameters::automation::BlockAutomation::new(&data, &values, 0.5) };
+    assert_eq!(queues.visits, queues.entries.len());
+    assert_eq!(automation.points[11].value_at(0), 0.4);
+    assert_eq!(automation.points[32].value_at(0), 0.2);
+    assert_eq!(
+        automation.mask,
+        [1 << 11, 1, 1 << (parameters::PITCH_BEND_INDEX % 64)]
+    );
 }
