@@ -31,6 +31,7 @@ FLAGS = ["--edition=2024", "-D", "warnings", "-C", "opt-level=3",
          "-C", "target-feature=+avx2,+fma"]
 SIDES = ("before", "after")
 ALPHA = 0.05
+RELATIVE_RMS_LIMIT = 1e-4
 
 
 def capture(*args, cwd=ROOT):
@@ -41,7 +42,8 @@ def build(tree, destination, harness):
     # 同一ハーネスと、計測開始前に固定した各実装のソースを使う。
     shutil.copytree(tree / "src", destination / "src")
     (destination / "benchmarks").mkdir()
-    (destination / "benchmarks/standard.rs").write_bytes(harness)
+    for name, source in harness.items():
+        (destination / "benchmarks" / name).write_bytes(source)
     digest = hashlib.sha256()
     for path in sorted((destination / "src").rglob("*")):
         if path.is_file():
@@ -63,8 +65,9 @@ def build(tree, destination, harness):
     return binary, metadata
 
 
-def measure(binary, case, rate, buffer, audio_seconds, burn_in_ms):
-    raw = capture(str(binary), str(rate), str(buffer), str(audio_seconds), case, str(burn_in_ms))
+def measure(binary, case, rate, buffer, audio_seconds, burn_in_ms, output=None):
+    raw = capture(str(binary), str(rate), str(buffer), str(audio_seconds), case, str(burn_in_ms),
+                  *([] if output is None else [str(output)]))
     rows = list(csv.DictReader(io.StringIO(raw)))
     if len(rows) != 1 or rows[0]["case"] != case:
         raise ValueError("Unexpected benchmark case")
@@ -174,16 +177,45 @@ def analyze(blocks, names):
     return results
 
 
+def compare_audio(results, runs, measure_case, path, frames):
+    # 計測済み波形が異なるケースだけを再生成し、同じ演奏区間の左右をまとめて比較する。
+    fingerprints = {(run["case"], run["side"]): run["fingerprint"] for run in runs}
+
+    def render(name, side):
+        check = measure_case(side, name, path)
+        if check["fingerprint"] != fingerprints[name, side]:
+            raise ValueError(f"Non-reproducible audio: {name}/{side}")
+        samples = np.fromfile(path, dtype="<f8")
+        if samples.size != frames * 2 or not np.isfinite(samples).all():
+            raise ValueError(f"Invalid audio: {name}/{side}")
+        return samples
+
+    for name, result in results.items():
+        error = 0.0
+        if not result["audio_same"]:
+            before, after = (render(name, side) for side in SIDES)
+            peak = np.max(np.abs(before))
+            if peak == 0:
+                # 基準無音では比を定義せず、非ゼロの出力をすべて不合格にする。
+                error = None if after.any() else 0.0
+            else:
+                # 小振幅でも二乗でアンダーフローしないよう両方を同じ倍率で正規化する。
+                error = float(np.linalg.norm((after - before) / peak) / np.linalg.norm(before / peak))
+        result["relative_rms_error"] = error
+        result["audio_pass"] = error is not None and error <= RELATIVE_RMS_LIMIT
+
+
 def report(results):
     for name, r in results.items():
         print(f"{name}: blocks={r['blocks']}, df={r['df']}, {r['status']}, audio={'same' if r['audio_same'] else 'changed'}")
+        print(f"  relative RMS error={r['relative_rms_error']} limit={RELATIVE_RMS_LIMIT} pass={r['audio_pass']}")
         for key in ["before", "after", "difference"]:
             x = r[key]
             print(f"  {key:10} mean={x['mean']:.4f} sd={x['sd']:.4f} median={x['median']:.4f} min={x['min']:.4f} max={x['max']:.4f} ns")
         print(f"  t={r['t']} p(two-sided)={r['p']} p(Holm)={r['p_holm']} CI95(per case)={r['ci95']}")
         print(f"  diagnostics: Shapiro p={r['shapiro_p']}, difference lag-1 r={r['lag1']}")
     print("not_detected means no detected difference, not equivalence or approval.")
-    return int(any(r["status"] in ["slower", "undefined"] for r in results.values()))
+    return int(any(not r["audio_pass"] or r["status"] in ["slower", "undefined"] for r in results.values()))
 
 
 def main():
@@ -219,7 +251,7 @@ def main():
     if Path("/proc/cpuinfo").is_file():
         cpu = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                     if line.startswith("model name")), cpu)
-    harness = (ROOT / "benchmarks/standard.rs").read_bytes()
+    harness = {name: (ROOT / "benchmarks" / name).read_bytes() for name in ("standard.rs", "vst3.rs")}
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="paired-bench-", dir=ROOT / "target") as temp:
         binaries, implementations = {}, {}
@@ -235,7 +267,7 @@ def main():
         names = [name for name in names if not args.case or any(name.startswith(p) for p in args.case)]
         if not names:
             parser.error("No matching cases")
-        conditions = dict(schema=4, suite_sha256=hashlib.sha256(harness).hexdigest(),
+        conditions = dict(schema=5, suite_sha256=hashlib.sha256(b"".join(harness.values())).hexdigest(),
                           rustc=capture("rustc", "--version", "--verbose"), flags=FLAGS,
                           platform=platform.platform(), cpu=cpu,
                           affinity=sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
@@ -243,11 +275,16 @@ def main():
                           rate=args.rate, buffer=args.block, audio_seconds=args.audio_seconds, preparation_audio_seconds=2,
                           blocks=args.blocks, burn_in_ms=args.burn_in_ms, minimum_burn_in_cycles=1,
                           cooldown_seconds=args.cooldown_seconds, seed=seed, cases=names,
-                          alternative="two-sided", alpha=ALPHA, correction="holm")
-        blocks = run_blocks(names, lambda side, name: measure(binaries[side], name, args.rate, args.block,
-                                                             args.audio_seconds, args.burn_in_ms),
-                            args.blocks, args.cooldown_seconds, seed)
-    results = analyze(blocks, names)
+                          alternative="two-sided", alpha=ALPHA, correction="holm",
+                          relative_rms_limit=RELATIVE_RMS_LIMIT)
+
+        def measure_case(side, name, output=None):
+            return measure(binaries[side], name, args.rate, args.block, args.audio_seconds, args.burn_in_ms, output)
+
+        blocks = run_blocks(names, measure_case, args.blocks, args.cooldown_seconds, seed)
+        results = analyze(blocks, names)
+        compare_audio(results, blocks[0]["runs"], measure_case, Path(temp) / "audio.f64",
+                      args.rate * args.audio_seconds)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(dict(conditions=conditions, implementations=implementations,
                                           blocks=blocks, cases=results), indent=2, allow_nan=False) + "\n")

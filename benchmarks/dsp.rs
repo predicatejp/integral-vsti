@@ -213,6 +213,21 @@ fn main() {
             modulated.generate_sample(black_box(&modulated_input), black_box(rate))
         },
     );
+    // 乱数列を使うため、反復ごとに音声の一致を検査する標準ケースから分ける。
+    let mut noise = Oscillator::new();
+    let mut noise_input = input(Waveform::Noise, 7, 30.0);
+    noise_input.phase_modulated = true;
+    measure(
+        "oscillator/Noise/u7/phase-mod-pitch-changing",
+        "sample",
+        selection,
+        |i| {
+            let sweep = (i % 256) as f64 / 256.0;
+            noise_input.frequency_hz = 220.0 + 220.0 * sweep;
+            noise_input.phase_modulation = sweep - 0.5;
+            noise.generate_sample(black_box(&noise_input), black_box(rate))
+        },
+    );
     let mut idle = Oscillator::new();
     let mut idle_input = input(Waveform::Sine, 7, 30.0);
     idle_input.active = false;

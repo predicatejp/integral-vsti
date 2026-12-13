@@ -40,12 +40,14 @@ mod synth;
 mod voice;
 #[path = "../src/volume.rs"]
 mod volume;
+mod vst3;
 
 use std::{
     hint::black_box,
     time::{Duration, Instant},
 };
 use voice::Note;
+use vst3::{gui, retain, source::host};
 
 // 設定はUIの初期値から独立させ、新パラメーターの追加時には明示的に見直す。
 #[rustfmt::skip]
@@ -124,6 +126,10 @@ const PAD: &[(usize, f64)] = &[
     (19, 1200.),
     (20, 80.),
 ];
+#[rustfmt::skip]
+const KEYS: &[(usize, f64)] = &[
+    (0, 3.), (5, 400.), (8, 8.), (9, 1.), (22, -6.), (23, 1.), (24, -1200.), (25, -12.), (28, -18.),
+];
 const BELL: &[(usize, f64)] = &[
     (1, 2.),
     (3, 1000.),
@@ -135,6 +141,7 @@ const BELL: &[(usize, f64)] = &[
     (29, 30.),
     (30, 10.),
 ];
+const PM_UNISON: &[(usize, f64)] = &[(0, 3.), (6, 7.), (7, 12.)];
 
 #[derive(Clone, Copy)]
 enum Phrase {
@@ -159,6 +166,7 @@ struct Case {
     settings: &'static [(usize, f64)],
     extra: &'static [(usize, f64)],
     automation: Option<Automation>,
+    tempo_change: bool,
 }
 
 impl Case {
@@ -174,6 +182,7 @@ impl Case {
             settings,
             extra,
             automation: None,
+            tempo_change: false,
         }
     }
 }
@@ -212,8 +221,7 @@ fn cases() -> Vec<Case> {
         Case::new("square-lead", Phrase::Mono, LEAD, &[]),
         Case::new("saw-chords", Phrase::Chord, CHORD, &[]),
         Case::new("slow-pad", Phrase::Chord, PAD, &[]),
-        Case::new("three-osc-keys", Phrase::Chord,
-            &[(0, 3.), (5, 400.), (8, 8.), (9, 1.), (22, -6.), (23, 1.), (24, -1200.), (25, -12.), (28, -18.)], &[]),
+        Case::new("three-osc-keys", Phrase::Chord, KEYS, &[]),
         Case::new("phase-mod-bell", Phrase::Arpeggio, BELL, &[]),
         Case::new("portamento-lead", Phrase::Legato, LEAD, &[(12, 0.), (parameters::PORTAMENTO, 120.)]),
         Case::new("soft-bass", Phrase::Bass, BASS, SOFT),
@@ -237,8 +245,14 @@ fn cases() -> Vec<Case> {
               (44, 2.), (123, -12.), (124, 3.), (128, 2.), (34, 1.), (36, -3.), (41, 2.), (108, 1.)]),
         Case::new("release-tail", Phrase::Tail, PAD, REVERB),
         Case::new("idle-pad", Phrase::Idle, PAD, &[]),
+        Case::new("phase-mod-saw", Phrase::Arpeggio, BELL, &[(0, 3.)]),
+        Case::new("phase-mod-square", Phrase::Arpeggio, BELL, &[(0, 2.)]),
+        Case::new("phase-mod-triangle", Phrase::Arpeggio, BELL, &[(0, 1.)]),
+        Case::new("phase-mod-unison", Phrase::Arpeggio, BELL, PM_UNISON),
+        Case::new("master-unity", Phrase::Mono, &[], &[(13, 0.)]),
+        Case { tempo_change: true, ..Case::new("delay-tempo", Phrase::Mono, LEAD, DELAY) },
     ];
-    // 操作されることの多い連続量を、個別に4秒周期で往復させる。
+    // 1項目ずつ4秒周期で往復させる。波形と段数は選択肢に丸めて変更点まで保持する。
     for (name, phrase, settings, extra, index, low, high) in [
         ("auto-cutoff", Phrase::Chord, CHORD, &[][..], 10, 1200., 4800.),
         ("auto-resonance", Phrase::Chord, CHORD, &[], 11, 0.7, 2.5),
@@ -256,6 +270,16 @@ fn cases() -> Vec<Case> {
         ("auto-chorus-depth", Phrase::Chord, PAD, CHORUS, 76, 1., 4.),
         ("auto-phaser-center", Phrase::Chord, CHORD, &[(42, 5.)], 93, 500., 2000.),
         ("auto-compressor-threshold", Phrase::Chord, CHORD, &[(42, 2.)], 109, -30., -12.),
+        ("auto-phase-mod-pitch-bend", Phrase::Arpeggio, BELL, PM_UNISON, parameters::PITCH_BEND_INDEX, -1., 1.),
+        ("auto-amp-attack", Phrase::Chord, CHORD, &[], 1, 5., 100.),
+        ("auto-cutoff-attack", Phrase::Chord, PAD, &[], 14, 50., 600.),
+        ("auto-osc2-volume", Phrase::Chord, KEYS, &[], 25, -24., -6.),
+        ("auto-osc2-tune", Phrase::Chord, KEYS, &[], 24, -1200., 1200.),
+        ("auto-waveform", Phrase::Chord, CHORD, &[], 0, 1., 3.),
+        ("auto-eq-gain", Phrase::Chord, CHORD, EQ, 38, -6., 6.),
+        ("auto-eq-q", Phrase::Chord, CHORD, EQ, 39, 0.5, 4.),
+        ("auto-reverb-decay", Phrase::Chord, PAD, REVERB, 63, 0.5, 5.),
+        ("auto-filter-stages", Phrase::Chord, CHORD, &[], 9, 1., 2.),
     ] {
         let mut case = Case::new(name, phrase, settings, extra);
         case.automation = Some(Automation { index, low, high, period_seconds: 4. });
@@ -276,7 +300,23 @@ struct Scenario {
     // ホスト相当の変更点から計算した現在値。計測前に用意する。
     automation: Vec<f64>,
     parameter: Option<usize>,
+    tempo_step_samples: Option<usize>,
 }
+
+impl Scenario {
+    // ホストのテンポ通知はブロック先頭に届く。演奏位置は準備区間から通算する。
+    fn tempo_at(&self, position: usize) -> f64 {
+        if self
+            .tempo_step_samples
+            .is_some_and(|step| position / step % 2 == 1)
+        {
+            90.0
+        } else {
+            120.0
+        }
+    }
+}
+
 fn scenario(case: &Case, rate: usize, block: usize, length: usize) -> Scenario {
     let mut plain = BASE;
     for &(i, v) in case.settings.iter().chain(case.extra) {
@@ -373,6 +413,7 @@ fn scenario(case: &Case, rate: usize, block: usize, length: usize) -> Scenario {
         events,
         automation,
         parameter: case.automation.map(|a| a.index),
+        tempo_step_samples: case.tempo_change.then_some(rate / 2),
     }
 }
 
@@ -410,7 +451,7 @@ impl Playback {
         let s = &mut self.state;
         for chunk in output.chunks_mut(block) {
             let _float_mode = float_mode::FloatMode::flush_subnormals();
-            s.synth.set_tempo(120.0);
+            s.synth.set_tempo(scenario.tempo_at(s.position));
             if scenario.parameter.is_none() {
                 let mut at = 0;
                 while at < chunk.len() {
@@ -516,8 +557,146 @@ mod suite_tests {
                 );
             }
         }
+        for (name, _) in vst3::CASES {
+            assert!(names.insert(name));
+        }
         assert_eq!(effects, (0..=6).collect());
         assert!(three_slots);
+    }
+
+    #[test]
+    fn vst3_outputs_match_sample_timed_notes_steps_and_ramps() {
+        use vst3::Input;
+        const BLOCK: usize = 257;
+        for (name, input) in vst3::CASES {
+            let mut output = [[0.; 2]; 4 * BLOCK];
+            vst3::Playback::new(input, 48000, BLOCK).generate_samples(BLOCK, &mut output);
+            let (left, right) = output.as_flattened().split_at(output.len());
+
+            // 参照側はVST3キューを経由せず、同じ演奏を1サンプルずつ直接指定する。
+            let mut plain = BASE;
+            plain[1] = 0.;
+            plain[12] = 0.;
+            let voices = if matches!(input, Input::Notes) { 32 } else { 1 };
+            plain[8] = voices as f64;
+            let mut synth = synth::Synthesizer::new();
+            assert!(synth.set_sample_rate(48000.));
+            let mut values = std::array::from_fn(|i| parameters::to_normalized(i, plain[i]));
+            let (mut error, mut energy) = (0., 0.);
+            for b in 0..4 {
+                let (volume, pan, wave) = if b % 2 == 0 {
+                    (-12., -50., 3.)
+                } else {
+                    (-6., 50., 2.)
+                };
+                let previous = values;
+                for i in 0..BLOCK {
+                    match input {
+                        Input::First => values[13] = parameters::to_normalized(13, volume),
+                        Input::Ramps => {
+                            let t = (i + 1) as f64 / BLOCK as f64;
+                            for (k, target) in [(13, volume), (21, pan)] {
+                                values[k] = previous[k] * (1. - t)
+                                    + parameters::to_normalized(k, target) * t;
+                            }
+                        }
+                        Input::Step if i == BLOCK / 2 => {
+                            values[0] = parameters::to_normalized(0, wave)
+                        }
+                        _ => {}
+                    }
+                    synth.set_parameters(&values);
+                    if i == 0 && (b == 0 || voices == 32) {
+                        for id in 0..voices {
+                            let note = Note {
+                                id,
+                                channel: 0,
+                                pitch: 48 + id as i16,
+                            };
+                            assert!(synth.note_on(note, 0., 0.8));
+                        }
+                    }
+                    let at = b * BLOCK + i;
+                    for (x, y) in synth
+                        .generate_sample()
+                        .into_iter()
+                        .zip([left[at], right[at]])
+                    {
+                        energy += x * x;
+                        error += (x - y).powi(2);
+                    }
+                }
+            }
+            assert!(
+                energy > 0. && error <= 1e-8 * energy,
+                "{name}: {error}/{energy}"
+            );
+        }
+    }
+
+    #[test]
+    fn bandlimited_phase_modulation_uses_active_unison_and_bend() {
+        let cases = cases();
+        for (name, waveform, unison) in [
+            ("phase-mod-saw", 3., 1.),
+            ("phase-mod-square", 2., 1.),
+            ("phase-mod-triangle", 1., 1.),
+            ("phase-mod-unison", 3., 7.),
+            ("auto-phase-mod-pitch-bend", 3., 7.),
+        ] {
+            let case = cases.iter().find(|c| c.name == name).unwrap();
+            let scene = scenario(case, 48000, 256, 512);
+            let plain = |i| parameters::to_plain(i, scene.parameters[i]);
+            assert_eq!(plain(0), waveform);
+            assert!(plain(29) > 0.);
+            assert_eq!(plain(6), unison);
+            assert!(unison == 1. || plain(7) > 0.);
+            if name == "auto-phase-mod-pitch-bend" {
+                assert_eq!(scene.parameter, Some(parameters::PITCH_BEND_INDEX));
+                assert!(plain(parameters::PITCH) > 0.);
+                assert!(scene.automation.windows(2).all(|p| p[0] < p[1]));
+            }
+        }
+    }
+
+    #[test]
+    fn waveform_and_stage_changes_are_discrete_during_measurement() {
+        let cases = cases();
+        for (name, index, expected) in [
+            ("auto-waveform", 0, &[3., 2., 1., 2., 3.][..]),
+            ("auto-filter-stages", 9, &[2., 1., 2.]),
+        ] {
+            let case = cases.iter().find(|c| c.name == name).unwrap();
+            let scene = scenario(case, 48000, 256, 6 * 48000);
+            assert_eq!(scene.parameter, Some(index));
+            let mut actual = Vec::new();
+            for (i, &value) in scene.automation.iter().enumerate().skip(2 * 48000) {
+                if i == 2 * 48000 || value != scene.automation[i - 1] {
+                    assert!(i == 2 * 48000 || (i + 1) % 256 == 0);
+                    assert_eq!(value, parameters::canonical(index, value));
+                    actual.push(parameters::to_plain(index, value));
+                }
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn delay_tempo_changes_only_at_block_starts() {
+        let cases = cases();
+        let render = |name| {
+            let case = cases.iter().find(|c| c.name == name).unwrap();
+            let scene = scenario(case, 48000, 256, 48000);
+            let mut output = vec![[0.; 2]; 48000];
+            Playback::new(&scene, 48000).generate_samples(&scene, 256, &mut output);
+            output
+        };
+        let fixed = render("delay-lead");
+        let changing = render("delay-tempo");
+        // 500 ms（24000サンプル）経過後の最初のブロックからテンポが変わる。
+        let boundary = 24000_usize.next_multiple_of(256);
+        assert!(fixed[..boundary] == changing[..boundary]);
+        assert!(fixed[boundary..] != changing[boundary..]);
     }
 
     #[test]
@@ -613,12 +792,14 @@ fn main() {
         for case in &cases {
             println!("{}", case.name);
         }
+        for (name, _) in vst3::CASES {
+            println!("{name}");
+        }
         return;
     }
-    assert_eq!(
-        args.len(),
-        6,
-        "usage: standard RATE BUFFER AUDIO_SECONDS CASE BURN_IN_MS"
+    assert!(
+        matches!(args.len(), 6 | 7),
+        "usage: standard RATE BUFFER AUDIO_SECONDS CASE BURN_IN_MS [AUDIO_FILE]"
     );
     let rate: usize = args[1].parse().unwrap();
     let block: usize = args[2].parse().unwrap();
@@ -630,42 +811,78 @@ fn main() {
             && (4..=60).contains(&seconds)
             && burn_in_ms >= 10
     );
-    let case = cases
-        .iter()
-        .find(|c| c.name == args[4])
-        .expect("unknown case");
-    let warmup = 2 * rate;
-    let length = seconds * rate;
-    let scenario = scenario(case, rate, block, warmup + length);
-    let mut warm = vec![[0.; 2]; warmup];
-    let mut output = vec![[0.; 2]; length];
+    let name = &args[4];
+    let case = cases.iter().find(|c| c.name == name);
+    let mut warm = vec![[0.; 2]; 2 * rate];
+    let mut output = vec![[0.; 2]; seconds * rate];
+    let (burn_in_ns, burn_in_cycles, measurement_ns) =
+        if let Some(&(_, input)) = vst3::CASES.iter().find(|(n, _)| n == name) {
+            measure(
+                || vst3::Playback::new(input, rate, block),
+                |p, samples| p.generate_samples(block, samples),
+                &mut warm,
+                &mut output,
+                burn_in_ms,
+            )
+        } else {
+            let scene = scenario(
+                case.expect("unknown case"),
+                rate,
+                block,
+                warm.len() + output.len(),
+            );
+            measure(
+                || Playback::new(&scene, rate),
+                |p, samples| p.generate_samples(&scene, block, samples),
+                &mut warm,
+                &mut output,
+                burn_in_ms,
+            )
+        };
+    let ns = measurement_ns as f64 / output.len() as f64;
+    let (hash, peak, rms) = fingerprint(&output);
+    assert_eq!(
+        case.is_some_and(|c| matches!(c.phrase, Phrase::Idle)),
+        peak == 0.0,
+        "unexpected silence/nonzero"
+    );
+    if let Some(path) = args.get(6) {
+        use std::io::Write;
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        for x in output.as_flattened() {
+            file.write_all(&x.to_le_bytes()).unwrap();
+        }
+        file.flush().unwrap();
+    }
+    println!("case,ns,burn_in_ns,burn_in_cycles,measurement_ns,fingerprint,peak,rms");
+    println!(
+        "{name},{ns:.6},{burn_in_ns},{burn_in_cycles},{measurement_ns},{hash:016x},{peak:.12},{rms:.12}"
+    );
+}
+
+fn measure<T>(
+    new: impl Fn() -> T,
+    generate_samples: impl Fn(&mut T, &mut [[f64; 2]]),
+    warm: &mut [[f64; 2]],
+    output: &mut [[f64; 2]],
+    burn_in_ms: u64,
+) -> (u128, usize, u128) {
     // 演奏全体を最低1周処理して、測定区間で使う処理経路もウォームアップする。
     let burn_start = Instant::now();
     let mut burn_in_cycles = 0;
     let mut playback = loop {
-        let mut playback = Playback::new(&scenario, rate);
-        playback.generate_samples(&scenario, block, &mut warm);
+        let mut playback = new();
+        generate_samples(&mut playback, warm);
         // 最終回の音源準備もburn-inに含め、常に同じ演奏位置から計測する。
         if burn_in_cycles > 0 && burn_start.elapsed() >= Duration::from_millis(burn_in_ms) {
             break playback;
         }
-        playback.generate_samples(&scenario, block, &mut output);
+        generate_samples(&mut playback, output);
         burn_in_cycles += 1;
     };
     let burn_in_ns = burn_start.elapsed().as_nanos();
     let start = Instant::now();
-    playback.generate_samples(&scenario, block, &mut output);
+    generate_samples(&mut playback, output);
     let measurement_ns = start.elapsed().as_nanos();
-    let ns = measurement_ns as f64 / length as f64;
-    let (hash, peak, rms) = fingerprint(&output);
-    assert_eq!(
-        matches!(case.phrase, Phrase::Idle),
-        peak == 0.0,
-        "unexpected silence/nonzero"
-    );
-    println!("case,ns,burn_in_ns,burn_in_cycles,measurement_ns,fingerprint,peak,rms");
-    println!(
-        "{},{ns:.6},{burn_in_ns},{burn_in_cycles},{measurement_ns},{hash:016x},{peak:.12},{rms:.12}",
-        case.name
-    );
+    (burn_in_ns, burn_in_cycles, measurement_ns)
 }

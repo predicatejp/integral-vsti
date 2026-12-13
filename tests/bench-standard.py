@@ -9,6 +9,8 @@ import math
 from pathlib import Path
 import random
 import runpy
+import struct
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -117,11 +119,46 @@ class PairedTests(unittest.TestCase):
                     self.assertEqual(result["ns"], 100)
                     self.assertEqual(result["measurement_ns"], 19200000)
 
+    def test_audio_comparison_uses_both_channels_and_requires_exact_silence(self):
+        samples = {
+            "limit": ((1., 0.), (1., 1e-4)),
+            "over": ((1., 0.), (1., math.nextafter(1e-4, 1.))),
+            "silence": ((0., 0.), (0., -0.)),
+            "leak": ((0., 0.), (0., 1e-200)),
+        }
+        results = {name: dict(audio_same=False) for name in samples}
+        results["same"] = dict(audio_same=True)
+        runs = [dict(case=name, side=side, fingerprint=side) for name in samples for side in runner["SIDES"]]
+
+        def measure(side, name, path):
+            path.write_bytes(struct.pack("<dd", *samples[name][side == "after"]))
+            return dict(fingerprint=side)
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "audio.f64"
+            runner["compare_audio"](results, runs, measure, path, 1)
+            self.assertEqual(results["same"]["relative_rms_error"], 0.)
+            self.assertEqual(results["limit"]["relative_rms_error"], 1e-4)
+            self.assertTrue(results["limit"]["audio_pass"])
+            self.assertFalse(results["over"]["audio_pass"])
+            self.assertTrue(results["silence"]["audio_pass"])
+            self.assertFalse(results["leak"]["audio_pass"])
+            self.assertIsNone(results["leak"]["relative_rms_error"])
+            with self.assertRaisesRegex(ValueError, "Invalid audio"):
+                runner["compare_audio"](results, runs, measure, path, 2)
+            runs[0]["fingerprint"] = "different"
+            with self.assertRaisesRegex(ValueError, "Non-reproducible audio"):
+                runner["compare_audio"](results, runs, measure, path, 1)
+
     def test_report_does_not_reject_small_nonsignificant_increase(self):
         row = runner["paired_statistics"]([100.0] * 10, [100 + i - 4.4 for i in range(10)])
-        row.update(p_holm=row["p"], status="not_detected", audio_same=True)
+        row.update(p_holm=row["p"], status="not_detected", audio_same=False,
+                   relative_rms_error=1e-4, audio_pass=True)
         with redirect_stdout(io.StringIO()):
             self.assertEqual(runner["report"]({"case": row}), 0)
+            row["audio_pass"] = False
+            self.assertEqual(runner["report"]({"case": row}), 1)
+            row["audio_pass"] = True
             row["status"] = "slower"
             self.assertEqual(runner["report"]({"case": row}), 1)
 
