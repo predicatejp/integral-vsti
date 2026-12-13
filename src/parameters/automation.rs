@@ -10,6 +10,14 @@ use super::{
 use crate::abi::*;
 use std::ptr;
 
+pub type AutomationMask = [u64; HOST_COUNT.div_ceil(64)];
+
+pub struct BlockAutomation<'a> {
+    pub points: [ParameterPoints<'a>; HOST_COUNT],
+    /// 有効な変更点があるパラメーター。カーソルが進んでもブロック内では変わらない。
+    pub mask: AutomationMask,
+}
+
 /// 1回のprocess中だけホストから借用する、1パラメーターの変更点のカーソル。
 pub struct ParameterPoints<'a> {
     /// ホスト所有のIParamValueQueue。利用可能なキューがなければnull。
@@ -32,21 +40,15 @@ pub struct ParameterPoints<'a> {
     parameter: usize,
     /// キュー作成時に確定する補間モード。サンプルごとのParamID分類を省く。
     interpolates: bool,
-    /// 有効な変更点があるキューだけをDSPから共有値へ書き戻す。
-    /// 他パラメーターの状態復元を、無関係なオートメーションで上書きしない。
-    pub automated: bool,
 }
 
-impl<'a> ParameterPoints<'a> {
-    /// ホストのキューを1回列挙し、ParamIDごとのカーソルを構成する。
+impl<'a> BlockAutomation<'a> {
+    /// ホストのキューを1回列挙し、ParamIDごとのカーソルと変更対象を確定する。
     /// SAFETY: dataの入れ子のインターフェースはホスト所有で、dataの借用期間中有効。
-    pub unsafe fn all(
-        data: &'a ProcessData,
-        values: &[f64; COUNT],
-        pitch_bend: f64,
-    ) -> [Self; HOST_COUNT] {
+    pub unsafe fn new(data: &'a ProcessData, values: &[f64; COUNT], pitch_bend: f64) -> Self {
+        let mut mask = AutomationMask::default();
         let mut points = std::array::from_fn(|i| {
-            Self::empty(
+            ParameterPoints::empty(
                 data.num_samples,
                 i,
                 values.get(i).copied().unwrap_or(if i == PITCH_BEND_INDEX {
@@ -86,13 +88,17 @@ impl<'a> ParameterPoints<'a> {
                     point.table = Some(queue_table);
                     point.count = (queue_table.get_point_count)(queue);
                     point.advance();
-                    point.automated = point.next.is_some();
+                    if point.next.is_some() {
+                        mask[parameter / 64] |= 1 << (parameter % 64);
+                    }
                 }
             }
         }
-        points
+        Self { points, mask }
     }
+}
 
+impl ParameterPoints<'_> {
     fn empty(samples: i32, parameter: usize, previous_value: f64) -> Self {
         Self {
             queue: ptr::null_mut(),
@@ -105,7 +111,6 @@ impl<'a> ParameterPoints<'a> {
             previous: (-1, previous_value),
             parameter,
             interpolates: !holds_between_points(parameter),
-            automated: false,
         }
     }
 
@@ -146,7 +151,7 @@ impl<'a> ParameterPoints<'a> {
         while self.index < self.count {
             let mut offset = -1;
             let mut value = f64::NAN;
-            // SAFETY: allの契約によりキューは生存中。出力先は型の一致したローカル変数。
+            // SAFETY: BlockAutomation::newの契約によりキューは生存中。出力先は型の一致したローカル変数。
             let status =
                 unsafe { (table.get_point)(self.queue, self.index, &mut offset, &mut value) };
             self.index += 1;

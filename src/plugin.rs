@@ -3,7 +3,7 @@
 
 use crate::abi::*;
 use crate::host::HostRef;
-use crate::parameters::automation::ParameterPoints;
+use crate::parameters::automation::{AutomationMask, BlockAutomation, ParameterPoints};
 use crate::parameters::{self, IDS, NAMES, SharedParameters};
 use crate::synth::Synthesizer;
 use crate::voice::Note;
@@ -937,7 +937,8 @@ unsafe extern "system" fn process(this: This, data: *mut ProcessData) -> TResult
         // SAFETY: ホストはprocessと処理設定・停止を直列化する。
         let synth = unsafe { &mut *plugin.synth.get() };
         // SAFETY: 変更キューはこの呼び出し中有効。
-        let mut changes = unsafe { ParameterPoints::all(data, &values, synth.pitch_bend()) };
+        let mut automation = unsafe { BlockAutomation::new(data, &values, synth.pitch_bend()) };
+        let changes = &mut automation.points;
         synth.set_pitch_bend(changes[parameters::PITCH_BEND_INDEX].value_at(0));
         let loaded = changes[parameters::PROGRAM_INDEX].take_program_at(0);
         if loaded {
@@ -948,7 +949,8 @@ unsafe extern "system" fn process(this: This, data: *mut ProcessData) -> TResult
         }
         for (i, value) in values.iter_mut().enumerate() {
             *value = changes[i].value_at(0);
-            if loaded || changes[i].automated {
+            // 無関係なパラメーターの状態復元を上書きしない。
+            if loaded || automation.mask[i / 64] & (1 << (i % 64)) != 0 {
                 plugin.processor_parameters.set(i, *value);
             }
         }
@@ -991,7 +993,7 @@ unsafe extern "system" fn process(this: This, data: *mut ProcessData) -> TResult
     let values = plugin.processor_parameters.snapshot();
     synth.set_parameters(&values);
     // SAFETY: 音色設定とProgramのカーソルはこのprocess中だけホストのキューを借用する。
-    let mut changes = unsafe { ParameterPoints::all(data, &values, synth.pitch_bend()) };
+    let mut automation = unsafe { BlockAutomation::new(data, &values, synth.pitch_bend()) };
     let event_active = plugin.event_active.load(Ordering::Relaxed);
     if !event_active {
         synth.stop();
@@ -1026,7 +1028,7 @@ unsafe extern "system" fn process(this: This, data: *mut ProcessData) -> TResult
                     data,
                     channels,
                     cursor..event.sample_offset,
-                    &mut changes,
+                    &mut automation,
                     &mut peak,
                 )
             };
@@ -1060,7 +1062,7 @@ unsafe extern "system" fn process(this: This, data: *mut ProcessData) -> TResult
             data,
             channels,
             cursor..data.num_samples,
-            &mut changes,
+            &mut automation,
             &mut peak,
         )
     };
@@ -1080,10 +1082,8 @@ unsafe extern "system" fn process(this: This, data: *mut ProcessData) -> TResult
     OK
 }
 
-type AutomationMask = [u64; (parameters::HOST_COUNT).div_ceil(64)];
-
 // SAFETY契約: channelsの各要素はnum_samples個の書き込み領域。rangeは範囲内。
-// changesはこのprocessから借用し、
+// automationはこのprocessから借用し、
 // これまでの区間と順に処理する。同時刻の変更をすべて適用してからノートを処理する。
 unsafe fn generate_samples(
     plugin: &Plugin,
@@ -1091,13 +1091,11 @@ unsafe fn generate_samples(
     data: &ProcessData,
     channels: Option<[This; 2]>,
     range: std::ops::Range<i32>,
-    changes: &mut [ParameterPoints<'_>; parameters::HOST_COUNT],
+    automation: &mut BlockAutomation<'_>,
     peak: &mut f32,
 ) -> u64 {
-    let mut automated: AutomationMask = [0; (parameters::HOST_COUNT).div_ceil(64)];
-    for (i, point) in changes.iter().enumerate() {
-        automated[i / 64] |= u64::from(point.automated) << (i % 64);
-    }
+    let changes = &mut automation.points;
+    let automated = automation.mask;
     // バッファの有無と精度は区間ごとに選び、サンプルループ内では分岐しない。
     let nonzero = match channels {
         Some(channels) if data.symbolic_sample_size == SAMPLE32 => {
