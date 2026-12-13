@@ -5,14 +5,14 @@
 
 ## 標準性能回帰スイート
 
-`standard.rs`は現在の音源構成を対象とする41ケース（固定設定25・連続操作16）です。発振器・音量／カットオフAHDSR・各Voiceのフィルタ、Voice合成後の3エフェクトスロット・EQ・Limiter・Masterを通して測定します。全パラメーターを明示し、製品の初期値変更から独立させています。単体エフェクトは先頭スロット、連結ケースは3スロットをすべて使います。
+`standard.rs`は62ケース（音色と演奏31・オートメーション26・VST3処理5）です。発振器・音量／カットオフAHDSR・各Voiceのフィルタ、Voice合成後の3エフェクトスロット・EQ・Limiter・Masterを通して測定します。全パラメーターを明示し、製品の初期値変更から独立させています。単体エフェクトは先頭スロット、連結ケースは3スロットをすべて使います。
 変更前・変更後のGit worktreeを指定し、同一のハーネス・コンパイラー・最適化オプションでそれぞれの`src/`のコピーをビルドします。
 設定配列を値渡しする旧Rust APIには`owned_parameter_api`のcfgで呼出しを適応します。設定値・変更時刻は共通とし、現行APIには製品と同じ変更候補を渡します。
 基準値JSONを後日の測定と比較する方式は使わず、同じ実験の同じブロック内で変更前後を対応付けます。
 固定設定のケースはノート境界で区切って`Synthesizer::generate_samples`を呼び、オートメーション中は各サンプルの設定を適用して`generate_sample`を呼びます。
-Pitch Bendは`set_pitch_bend`を使い、テンポは各音声ブロックで120 BPMを通知します。
+Pitch Bendは`set_pitch_bend`を使い、テンポは`delay-tempo`を除き各音声ブロックで120 BPMを通知します。`vst3-`の5ケースは`vst3.rs`から本体の`IAudioProcessor::process`を呼びます。
 
-[現行41ケースの構成と検証結果](https://github.com/predicatejp/integral-vsti/wiki/Standard-performance-suite-2026-11-13)をWikiにまとめています。
+[41ケースの構成と検証結果（2026-11-13）](https://github.com/predicatejp/integral-vsti/wiki/Standard-performance-suite-2026-11-13)をWikiにまとめています。
 
 ### 準備・実行
 
@@ -67,7 +67,7 @@ burn-inの10msは実時間の下限で、上限ではありません。最低1�
 
 `not_detected`は「差を検出できず」であり、「同等」「悪化なし」「採用可」を証明しません。
 差の標準偏差が0のときはt検定を定義できないため、t・p・信頼区間をnull、結果を`undefined`とします。
-`slower`または`undefined`が1件でもあれば終了コード1。それ以外の0は測定・解析の完了を表し、採用の自動承認ではありません。
+`slower`、`undefined`、音声誤差の許容範囲超過のいずれかが1件でもあれば終了コード1。それ以外の0は測定・解析の完了を表し、採用の自動承認ではありません。
 他ケースの改善で有意な悪化を相殺しません。効果量と信頼区間を確認し、対象とした改善より大きな悪化は採用前に再検討します。
 
 対応t検定は**ブロックごとの差の独立性と、おおむね正規的な分布**を前提とします。
@@ -86,8 +86,10 @@ burn-inの10msは実時間の下限で、上限ではありません。最低1�
 JSONにはソースのコミット・変更有無・ソースとバイナリのハッシュ、共通ハーネスのハッシュ、各側のcfgと実コンパイル引数、Python／SciPy／NumPy／Rust・OS・CPU、
 CPU affinity、seed、全実行の順序・開始終了時刻・burn-in実時間／周回数・本測定の実時間（`measurement_ns`）、ブロックごとの測定値、音声ハッシュ・ピーク・RMS、全解析結果を保存します。
 同じ実装・ケースの反復出力は一致を要求し、変更前後の音声一致は`audio_same`で別に記録します。
+波形が異なる場合だけ全計測後に両側を再生成し、計測時のハッシュと照合します。準備区間を除いた測定区間の左右全サンプルで
+`relative_rms_error = RMS(変更後 − 変更前) / RMS(変更前)` を求め、10⁻⁴（−80 dB）以下なら`audio_pass=true`とします。基準が無音なら完全な無音を要求します。
 ペア不足・重複・不正値は検定前に拒否します。旧方式の独立した測定JSONを対応ペアとして再利用しません。
-回帰テストは次のコマンドで実行します。Rust側ではケース設定、レガート／残響のイベント列、値保持と補間、分割生成の時刻継続を検査します。Python側では無作為化・対応付け・統計解析・burn-inを検査します。
+回帰テストは次のコマンドで実行します。Rust側ではケース設定、イベント列、値保持と補間、分割生成の時刻継続、VST3出力とサンプルごとに直接生成した波形の一致を検査します。Python側では無作為化・対応付け・統計解析・burn-in・相対RMS誤差の判定を検査します。
 
 ```sh
 rustc --edition=2024 -D warnings -C opt-level=2 -C target-feature=+avx2,+fma --test benchmarks/standard.rs -o target/standard-tests
@@ -97,7 +99,7 @@ target/bench-venv/bin/python tests/bench-standard.py
 
 ### 音色と演奏の固定ケース
 
-PhaseはZero、PortamentoのケースはKeepです。ベロシティは0.65〜0.8、Masterは−6 dB、Pitchの適用幅は200 centです。Amp Sensitivityは100%、Filter Amount Sensitivityは`saw-bass`で75%、その他は0%です。
+PhaseはZero、PortamentoのケースはKeepです。ベロシティは0.65〜0.8、Masterは`master-unity`を除き−6 dB、Pitchの適用幅は200 centです。Amp Sensitivityは100%、Filter Amount Sensitivityは`saw-bass`で75%、その他は0%です。
 基本AHDSRはA=10 ms、H=0、D=120 ms、S=0.7、R=100 ms。Osc1のVolは0 dB、表で変更していないOsc2/3はSine・Tune=0・Vol=−∞、変調量は0です。
 Cutoffはノート基準のcentで指定します。左右の音声出力と、ノートオン／オフによるエンベロープ・フィルタ残響を計測に含めます。
 
@@ -128,6 +130,10 @@ Cutoffはノート基準のcentで指定します。左右の音声出力と、�
 | `chain-lead` | リード＋Distortion → Phaser → Compressor → EQ → Limiter | モノのメロディー |
 | `release-tail` | パッド＋Reverb（`reverb-pad`と同設定） | 最初の4音コードを1.75秒で離し、2秒以降のreleaseと残響を測定 |
 | `idle-pad` | パッドの設定、ノートなし | 無音時の処理 |
+| `phase-mod-saw`・`phase-mod-square`・`phase-mod-triangle` | ベルのOsc1だけをSaw・Square・Triangleに変更 | アルペジオ |
+| `phase-mod-unison` | `phase-mod-saw`にUnison 7、Detune 12 cent | アルペジオ |
+| `master-unity` | `sine-mono`のMasterを0 dBに変更 | モノのメロディー |
+| `delay-tempo` | `delay-lead`で500 msごとに120／90 BPMを切替。各境界以降の最初のブロックで通知 | モノのメロディー |
 
 連結ケースの設定は以下のとおりです。各処理の順序・パラメーターはスロット位置に固定します。
 
@@ -160,14 +166,30 @@ Monoは1枠、プラック・ベルは4枠、コード・パッドは8枠の循�
 | `auto-chorus-depth` | Depth 1〜4 ms | `chorus-pad` |
 | `auto-phaser-center` | Center 500〜2000 Hz | `phaser-keys` |
 | `auto-compressor-threshold` | Threshold −30〜−12 dB | `compressor-chords` |
+| `auto-phase-mod-pitch-bend` | ベンド入力−1〜+1（適用幅200 cent） | `phase-mod-unison` |
+| `auto-amp-attack` | 音量Attack 5〜100 ms | コード |
+| `auto-cutoff-attack` | カットオフAttack 50〜600 ms | パッド |
+| `auto-osc2-volume`・`auto-osc2-tune` | Osc2 Vol −24〜−6 dB、またはTune −1200〜+1200 cent | `three-osc-keys` |
+| `auto-waveform`・`auto-filter-stages` | Triangle／Square／Saw、またはLP1／LP2を切替 | コード |
+| `auto-eq-gain`・`auto-eq-q` | Mid Gain −6〜+6 dB、またはMid Q 0.5〜4 | `eq-keys` |
+| `auto-reverb-decay` | Decay 0.5〜5 s | `reverb-pad` |
 
 ブロック末尾に1変更点が届く条件をモデル化します。連続パラメーターは前ブロック末尾の値から正規化値を線形補間し、
-Cutoffは本体の`holds_between_points`に従い変更点まで保持します。Pitch Bendは音色設定の配列と分け、専用の入力へ連続値を渡します。
+Cutoff・波形・フィルタ段数は本体の`holds_between_points`に従い変更点まで保持します。Pitch Bendは音色設定の配列と分け、専用の入力へ連続値を渡します。
 曲線とノート列は計測前に準備し、計測中は設定更新・ノート処理・DSP・ステレオ出力バッファ書き込みを行います。
 測定の入口はSynthesizerの生成・設定メソッドです。
 
-毎回の出力について有限性・発音／無音・反復のビット一致を検査し、ハッシュ・ピーク・RMSも保存します。
-`audio_same=false`は波形差の確認を促す表示で、時間差の検定とは分けます。数値計算を変更した場合は音声側の回帰テストも実行します。
+### VST3処理
+
+ステレオのfloat64出力で、イベントとパラメーターのキュー読み取りから出力バッファへの書き込みまでを計測します。初期音色はSine、Phase Keep、Attack 0 ms、ベロシティ0.8です。32音のケースを除きノート48を保持します。
+
+| ケース | 各ブロックの入力 |
+| --- | --- |
+| `vst3-steady` | イベント・変更キューなし |
+| `vst3-32-notes` | Polyphony 32、先頭でノート48〜79を同時に再発音 |
+| `vst3-first-point` | 先頭1点でMaster −12／−6 dBを切替 |
+| `vst3-multi-queue` | 末尾にMaster −12／−6 dBとPan −50／+50%の2キューを渡し、両方を線形補間 |
+| `vst3-discrete` | 中央1点でSaw／Squareを切替 |
 
 ## コンポーネント別マイクロベンチマーク
 
@@ -221,6 +243,7 @@ target/generate-oscillator-tables > src/oscillator_tables.rs
 Width/Panの計測は`synth/p32/u7/width`（Width=100%固定）、`width-changing`（1000サンプルで0〜100%）、`pan-changing`（Width=100%、1000サンプルでPanを−100〜＋100%）です。1/8/32ポリフォニー・1/7ユニゾンの各組み合わせで同じケースを実行できます。
 
 Noiseは`oscillator/Noise/`と`synth/p32/u7/noise`などで測定します。後者は32音・7ユニゾン・Detune=30 cent・LP2です。乱数の初期化は測定区間の前に行います。
+`oscillator/Noise/u7/phase-mod-pitch-changing`は位相変調と周波数を毎サンプル更新します。乱数列が実行ごとに異なるため、単体の速度計測に限定します。
 
 ディストーション単体は`distortion/`で計測します。ステレオ入力、Gain=12 dB、None/Soft/Hard、固定ADAA2のWet処理を比較します。
 
