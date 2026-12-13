@@ -335,6 +335,36 @@ impl Filter {
         }
     }
 
+    /// 入力がゼロで係数が一定の区間に、両段の残響を出力する。
+    pub(super) fn process_tail_samples(
+        &mut self,
+        output: &mut [[f64; 2]],
+        filter_type: FilterType,
+        parameters: &FilterParameters,
+        sample_rate: f64,
+    ) {
+        let Some((first, rest)) = output.split_first_mut() else {
+            return;
+        };
+        let history = |filter: &Self| {
+            filter
+                .state
+                .stages
+                .each_ref()
+                .map(|stage| stage.state.integrators.map(|pair| pair.map(f64::to_bits)))
+        };
+        let previous = history(self);
+        *first = self.process_sample([0.0; 2], filter_type, parameters, sample_rate);
+        // FTZ下では微小な非ゼロの履歴で更新が止まることもある。その出力を保つ。
+        if history(self) == previous {
+            rest.fill(*first);
+        } else {
+            for sample in rest {
+                *sample = self.process_sample([0.0; 2], filter_type, parameters, sample_rate);
+            }
+        }
+    }
+
     #[inline(always)]
     pub fn process_sample(
         &mut self,
@@ -515,6 +545,24 @@ mod tests {
                 "{kind:?}: relative RMS error={relative_error:e}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn stationary_filter_tail_preserves_nonzero_output() {
+        let _mode = crate::float_mode::FloatMode::flush_subnormals();
+        let mut filter = Filter::new();
+        // 第2段の右だけに、更新量がFTZでゼロになる履歴を残す。
+        let tail = [0.0, f64::MIN_POSITIVE];
+        filter.state.stages[1].state.integrators[1] = tail;
+        let parameters = FilterParameters {
+            cutoff_hz: 440.0,
+            ..TEST_PARAMETERS
+        };
+        let mut output = [[0.0; 2]; 32];
+        filter.process_tail_samples(&mut output, FilterType::LowPass2, &parameters, 48_000.0);
+        assert_eq!(output, [tail; 32]);
+        assert_eq!(filter.state.stages[1].state.integrators[1], tail);
     }
 
     #[test]

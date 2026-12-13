@@ -463,6 +463,34 @@ impl Voice {
         self.generate_one_sample::<false>(sample_rate, gains, mono_gains, Some(cache))
     }
 
+    /// 先頭サンプルで停止が反映され、入力もフィルタ係数も変わらない区間。
+    #[inline]
+    fn tail_only(&self) -> bool {
+        !self.state.oscillator_inputs[0].active
+            && !self.state.envelope.is_active()
+            && !self.state.cutoff_envelope.is_active()
+            // 先頭の更新でreleaseが終わった直後は、次のサンプルで変調が0に戻る。
+            && (matches!(self.state.filter_type, FilterType::None)
+                || self.state.cutoff_modulation.0 == 0.0)
+    }
+
+    fn generate_tail_samples(&mut self, sample_rate: f64, output: &mut [[f64; 2]]) {
+        if matches!(self.state.filter_type, FilterType::None) {
+            output.fill([0.0; 2]);
+            return;
+        }
+        self.state.filter.process_tail_samples(
+            output,
+            self.state.filter_type,
+            &FilterParameters {
+                cutoff_hz: (self.state.oscillator_inputs[0].frequency_hz * self.state.cutoff_ratio)
+                    .min(f64::MAX),
+                resonance_q: self.state.resonance_q,
+            },
+            sample_rate,
+        );
+    }
+
     /// 定常入力が同じ区間の先頭で必要な準備を済ませ、残りのサンプルを生成する。
     pub fn generate_samples(
         &mut self,
@@ -473,15 +501,8 @@ impl Voice {
     ) {
         if let Some((first, rest)) = output.split_first_mut() {
             *first = self.generate_sample(sample_rate, gains, mono_gains);
-            // 先頭を生成した時点で既に停止済みなら、後続の入力・時計も変化しない。
-            // 更新直後にreleaseが完了した区間は、active表示の同期を通常経路へ任せる。
-            if matches!(self.state.filter_type, FilterType::None)
-                && !self.state.oscillator_inputs[0].active
-                && !self.state.envelope.is_active()
-                && !self.state.cutoff_envelope.is_active()
-            {
-                std::hint::cold_path();
-                rest.fill([0.0; 2]);
+            if self.tail_only() {
+                self.generate_tail_samples(sample_rate, rest);
                 return;
             }
             // 移行中は周波数がサンプルごとに変わるため、定常入力専用の経路を使わない。
@@ -524,13 +545,8 @@ impl Voice {
         if let Some((first, rest)) = output.split_first_mut() {
             let (first_cache, rest_caches) = caches.split_first_mut().unwrap();
             *first = self.generate_cached_sample(sample_rate, gains, mono_gains, first_cache);
-            if matches!(self.state.filter_type, FilterType::None)
-                && !self.state.oscillator_inputs[0].active
-                && !self.state.envelope.is_active()
-                && !self.state.cutoff_envelope.is_active()
-            {
-                std::hint::cold_path();
-                rest.fill([0.0; 2]);
+            if self.tail_only() {
+                self.generate_tail_samples(sample_rate, rest);
                 return;
             }
             if self.state.oscillators_prepared != 0b111 {
@@ -823,6 +839,67 @@ impl Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn series_preserves_filter_tail_silence_and_retrigger() {
+        let shape = EnvelopeParameters {
+            attack_ms: 0.0,
+            release_ms: 0.0,
+            ..DEFAULT_ENVELOPE
+        };
+        let note = Note {
+            id: 1,
+            channel: 0,
+            pitch: 69,
+        };
+        let gains = [[0.0, 1.0]; 7]; // 右だけに残響を残す。
+        let rate = 48_000.0;
+        let mut serial = Voice::new();
+        serial.set_parameters(Waveform::Sine, shape, 1, 0.0, PhaseMode::Keep);
+        // 音量停止の1サンプル後にカットオフのreleaseが終わる。
+        serial.set_cutoff_envelope(
+            EnvelopeParameters {
+                release_ms: 1.0 / 48.0,
+                ..shape
+            },
+            1200.0,
+        );
+        serial.set_filter(FilterType::LowPass2, 1200.0, 2.0);
+        let mut series = serial.clone();
+        let mut cached = serial.clone();
+        for block in 0..5 {
+            for voice in [&mut serial, &mut series, &mut cached] {
+                match block {
+                    1 => voice.note_off(note),
+                    2 => {} // 残響だけが続く。
+                    3 => voice.stop(),
+                    _ => assert!(voice.note_on(note, 0.0, 1.0)),
+                }
+            }
+            let mut a = [[f64::NAN; 2]; 32];
+            let mut b = a;
+            let mut caches = [CutoffRatioCache::new(); 32];
+            series.generate_samples(rate, &gains, &[1.0; 2], &mut a);
+            cached.generate_cached_samples(rate, &gains, &[1.0; 2], &mut b, &mut caches);
+            let expected: [_; 32] =
+                std::array::from_fn(|_| serial.generate_sample(rate, &gains, &[1.0; 2]));
+            for output in [a, b] {
+                if block == 3 {
+                    assert_eq!(output, [[0.0; 2]; 32]);
+                    assert_eq!(output, expected);
+                    continue;
+                }
+                let mut energy = 0.0;
+                let mut error = 0.0;
+                for (sample, reference) in output.into_iter().zip(expected) {
+                    assert_eq!(sample[0], 0.0);
+                    energy += reference[1].powi(2);
+                    error += (sample[1] - reference[1]).powi(2);
+                }
+                assert!(energy > 0.0 && error <= energy * 1e-8);
+            }
+        }
+    }
 
     #[test]
     fn shared_cutoff_series_preserves_prepared_and_modulated_audio() {
