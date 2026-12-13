@@ -1487,12 +1487,12 @@ void checkPitchBend(IComponent* component, IAudioProcessor* processor, IEditCont
     data.outputs = &bus; data.numOutputs = 1; data.inputEvents = &events;
     double phase = 0;
     for (int block = 0; block < 3; ++block) {
-        data.numSamples = block == 0 ? 33 : 257;
+        data.numSamples = block == 0 ? 67 : 257;
         // 中央までのランプ後に保持。同位置のNote Onより前にベンドを適用する。
         bend.values = block == 0 ? std::vector<std::pair<int32,ParamValue>>{{0,0},{16,0},{32,0.5}} : std::vector<std::pair<int32,ParamValue>>{};
         assert(processor->process(data) == kResultOk);
         for (int n = 0; n < data.numSamples; ++n) {
-            const double value = block == 0 ? (n <= 16 ? 0 : (n-16)/32.0) : 0.5;
+            const double value = block == 0 ? std::clamp((n-16)/32.0, 0.0, 0.5) : 0.5;
             const double expected = reference.next(std::sqrt(0.5) * std::sin(phase * 2 * std::acos(-1.0)));
             assert(std::abs(left[n]-expected) < 2e-5 && std::abs(right[n]-expected) < 2e-5);
             phase += 440.0 * std::exp2(value*2-1)/48000.0;
