@@ -96,6 +96,22 @@ impl<'a> BlockAutomation<'a> {
         }
         Self { points, mask }
     }
+
+    /// 各キューで読み込み済みの次の変更点のうち、最も遅い点の直後を返す。
+    /// そこまで処理したら再判定し、全キューを消費したら0を返す。
+    pub fn buffered_end(&self) -> i32 {
+        let mut end = 0;
+        for (word, mut pending) in self.mask.into_iter().enumerate() {
+            while pending != 0 {
+                let i = word * 64 + pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                if let Some((offset, _)) = self.points[i].next {
+                    end = end.max(offset + 1);
+                }
+            }
+        }
+        end
+    }
 }
 
 impl ParameterPoints<'_> {

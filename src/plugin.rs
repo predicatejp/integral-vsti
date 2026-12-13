@@ -3,7 +3,7 @@
 
 use crate::abi::*;
 use crate::host::HostRef;
-use crate::parameters::automation::{AutomationMask, BlockAutomation, ParameterPoints};
+use crate::parameters::automation::{AutomationMask, BlockAutomation};
 use crate::parameters::{self, IDS, NAMES, SharedParameters};
 use crate::synth::Synthesizer;
 use crate::voice::Note;
@@ -992,8 +992,11 @@ unsafe extern "system" fn process(this: This, data: *mut ProcessData) -> TResult
     let synth = unsafe { &mut *plugin.synth.get() };
     let values = plugin.processor_parameters.snapshot();
     synth.set_parameters(&values);
-    // SAFETY: 音色設定とProgramのカーソルはこのprocess中だけホストのキューを借用する。
-    let mut automation = unsafe { BlockAutomation::new(data, &values, synth.pitch_bend()) };
+    // 変更入力がないブロックは最初から全点消費後と同じ経路で生成する。
+    let mut automation = (!data.input_parameter_changes.is_null()).then(|| {
+        // SAFETY: 音色設定とProgramのカーソルはこのprocess中だけホストのキューを借用する。
+        unsafe { BlockAutomation::new(data, &values, synth.pitch_bend()) }
+    });
     let event_active = plugin.event_active.load(Ordering::Relaxed);
     if !event_active {
         synth.stop();
@@ -1091,19 +1094,16 @@ unsafe fn generate_samples(
     data: &ProcessData,
     channels: Option<[This; 2]>,
     range: std::ops::Range<i32>,
-    automation: &mut BlockAutomation<'_>,
+    automation: &mut Option<BlockAutomation<'_>>,
     peak: &mut f32,
 ) -> u64 {
-    let changes = &mut automation.points;
-    let automated = automation.mask;
     // バッファの有無と精度は区間ごとに選び、サンプルループ内では分岐しない。
     let nonzero = match channels {
         Some(channels) if data.symbolic_sample_size == SAMPLE32 => {
             generate_output_samples(
                 plugin,
                 synth,
-                changes,
-                automated,
+                automation,
                 range.clone(),
                 |offset, sample| {
                     let sample = sample.map(|value| value as f32);
@@ -1120,8 +1120,7 @@ unsafe fn generate_samples(
             generate_output_samples(
                 plugin,
                 synth,
-                changes,
-                automated,
+                automation,
                 range.clone(),
                 |offset, sample| {
                     *peak = (*peak).max(sample[0].abs().max(sample[1].abs()) as f32);
@@ -1133,23 +1132,24 @@ unsafe fn generate_samples(
                 },
             )
         }
-        None => generate_output_samples(plugin, synth, changes, automated, range.clone(), |_, _| 0),
+        None => generate_output_samples(plugin, synth, automation, range.clone(), |_, _| 0),
     };
     // ノートと同位置のパラメーターを先に適用。0サンプルフラッシュもここを通る。
-    if range.end < data.num_samples || data.num_samples == 0 {
+    if (range.end < data.num_samples || data.num_samples == 0)
+        && let Some(automation) = automation
+    {
         let mut values = synth.parameters();
-        apply_parameters(plugin, synth, changes, automated, range.end, &mut values);
+        apply_parameters(plugin, synth, automation, range.end, &mut values);
     }
     nonzero
 }
 
-/// 変更キューのない区間では、カーソル走査と設定比較をサンプルごとに行わない。
+/// 最後の変更点を処理した後はノート境界まで一括生成する。
 fn generate_output_samples(
     plugin: &Plugin,
     synth: &mut Synthesizer,
-    changes: &mut [ParameterPoints<'_>; parameters::HOST_COUNT],
-    automated: AutomationMask,
-    range: std::ops::Range<i32>,
+    automation: &mut Option<BlockAutomation<'_>>,
+    mut range: std::ops::Range<i32>,
     mut write: impl FnMut(usize, [f64; 2]) -> u64,
 ) -> u64 {
     const PITCH_ONLY: AutomationMask = {
@@ -1158,28 +1158,38 @@ fn generate_output_samples(
         mask
     };
     let mut nonzero = 0;
-    if automated.iter().all(|&word| word == 0) {
-        let mut samples = [[0.0; 2]; 32];
-        for start in (range.start..range.end).step_by(samples.len()) {
-            let count = (range.end - start).min(samples.len() as i32) as usize;
-            synth.generate_samples(&mut samples[..count]);
-            for (offset, &sample) in samples[..count].iter().enumerate() {
-                nonzero |= write(start as usize + offset, sample);
+    let mut values = None;
+    while !range.is_empty()
+        && let Some(block) = automation
+    {
+        let end = range.end.min(block.buffered_end());
+        if range.start >= end {
+            *automation = None;
+            break;
+        }
+        if block.mask == PITCH_ONLY {
+            // Pitch Bendだけの区間は、音色設定の複製・比較を必要としない。
+            let bend = &mut block.points[parameters::PITCH_BEND_INDEX];
+            for offset in range.start..end {
+                synth.set_pitch_bend(bend.value_at(offset));
+                nonzero |= write(offset as usize, synth.generate_sample());
+            }
+        } else {
+            let values = values.get_or_insert_with(|| synth.parameters());
+            for offset in range.start..end {
+                apply_parameters(plugin, synth, block, offset, values);
+                nonzero |= write(offset as usize, synth.generate_sample());
             }
         }
-        return nonzero;
+        range.start = end;
     }
-    if automated == PITCH_ONLY {
-        // Pitch Bendだけの区間は、音色設定の複製・比較を必要としない。
-        for offset in range {
-            synth.set_pitch_bend(changes[parameters::PITCH_BEND_INDEX].value_at(offset));
-            nonzero |= write(offset as usize, synth.generate_sample());
-        }
-    } else {
-        let mut values = synth.parameters();
-        for offset in range {
-            apply_parameters(plugin, synth, changes, automated, offset, &mut values);
-            nonzero |= write(offset as usize, synth.generate_sample());
+
+    let mut samples = [[0.0; 2]; 32];
+    for start in (range.start..range.end).step_by(samples.len()) {
+        let count = (range.end - start).min(samples.len() as i32) as usize;
+        synth.generate_samples(&mut samples[..count]);
+        for (offset, &sample) in samples[..count].iter().enumerate() {
+            nonzero |= write(start as usize + offset, sample);
         }
     }
     nonzero
@@ -1188,11 +1198,12 @@ fn generate_output_samples(
 fn apply_parameters(
     plugin: &Plugin,
     synth: &mut Synthesizer,
-    changes: &mut [ParameterPoints<'_>; parameters::HOST_COUNT],
-    automated: AutomationMask,
+    automation: &mut BlockAutomation<'_>,
     offset: i32,
     values: &mut [f64; parameters::COUNT],
 ) {
+    let changes = &mut automation.points;
+    let automated = automation.mask;
     let loaded =
         automated[parameters::PROGRAM_INDEX / 64] & (1 << (parameters::PROGRAM_INDEX % 64)) != 0
             && changes[parameters::PROGRAM_INDEX].take_program_at(offset);

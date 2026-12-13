@@ -757,6 +757,7 @@ fn parameter_queues_are_enumerated_once_and_keep_the_first_duplicate() {
     };
     let mut bend = TestPoint {
         id: parameters::PITCH_BEND_ID,
+        offset: 2,
         ..first
     };
     let mut queues = Queues {
@@ -775,15 +776,20 @@ fn parameter_queues_are_enumerated_once_and_keep_the_first_duplicate() {
     };
     // SAFETY: ProcessDataは整数とnull許容の生ポインターだけで、このスコープのキューを借用する。
     let mut data: ProcessData = unsafe { std::mem::zeroed() };
-    data.num_samples = 1;
+    data.num_samples = 4;
     data.input_parameter_changes = ptr::from_mut(&mut queues).cast();
     let mut values = parameters::defaults();
     values[32] = 0.2;
     let mut automation =
         unsafe { parameters::automation::BlockAutomation::new(&data, &values, 0.5) };
     assert_eq!(queues.visits, queues.entries.len());
+    assert_eq!(automation.buffered_end(), 3);
     assert_eq!(automation.points[11].value_at(0), 0.4);
     assert_eq!(automation.points[32].value_at(0), 0.2);
+    automation.points[64].value_at(0);
+    assert_eq!(automation.buffered_end(), 3);
+    automation.points[parameters::PITCH_BEND_INDEX].value_at(2);
+    assert_eq!(automation.buffered_end(), 0);
     assert_eq!(
         automation.mask,
         [1 << 11, 1, 1 << (parameters::PITCH_BEND_INDEX % 64)]
