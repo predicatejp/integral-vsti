@@ -992,8 +992,11 @@ unsafe extern "system" fn process(this: This, data: *mut ProcessData) -> TResult
     let synth = unsafe { &mut *plugin.synth.get() };
     let values = plugin.processor_parameters.snapshot();
     synth.set_parameters(&values);
-    // SAFETY: 音色設定とProgramのカーソルはこのprocess中だけホストのキューを借用する。
-    let mut automation = unsafe { BlockAutomation::new(data, &values, synth.pitch_bend()) };
+    // 変更入力がないブロックは最初から全点消費後と同じ経路で生成する。
+    let mut automation = (!data.input_parameter_changes.is_null()).then(|| {
+        // SAFETY: 音色設定とProgramのカーソルはこのprocess中だけホストのキューを借用する。
+        unsafe { BlockAutomation::new(data, &values, synth.pitch_bend()) }
+    });
     let event_active = plugin.event_active.load(Ordering::Relaxed);
     if !event_active {
         synth.stop();
@@ -1091,7 +1094,7 @@ unsafe fn generate_samples(
     data: &ProcessData,
     channels: Option<[This; 2]>,
     range: std::ops::Range<i32>,
-    automation: &mut BlockAutomation<'_>,
+    automation: &mut Option<BlockAutomation<'_>>,
     peak: &mut f32,
 ) -> u64 {
     // バッファの有無と精度は区間ごとに選び、サンプルループ内では分岐しない。
@@ -1132,7 +1135,9 @@ unsafe fn generate_samples(
         None => generate_output_samples(plugin, synth, automation, range.clone(), |_, _| 0),
     };
     // ノートと同位置のパラメーターを先に適用。0サンプルフラッシュもここを通る。
-    if range.end < data.num_samples || data.num_samples == 0 {
+    if (range.end < data.num_samples || data.num_samples == 0)
+        && let Some(automation) = automation
+    {
         let mut values = synth.parameters();
         apply_parameters(plugin, synth, automation, range.end, &mut values);
     }
@@ -1143,7 +1148,7 @@ unsafe fn generate_samples(
 fn generate_output_samples(
     plugin: &Plugin,
     synth: &mut Synthesizer,
-    automation: &mut BlockAutomation<'_>,
+    automation: &mut Option<BlockAutomation<'_>>,
     mut range: std::ops::Range<i32>,
     mut write: impl FnMut(usize, [f64; 2]) -> u64,
 ) -> u64 {
@@ -1154,14 +1159,17 @@ fn generate_output_samples(
     };
     let mut nonzero = 0;
     let mut values = None;
-    while !range.is_empty() {
-        let end = range.end.min(automation.buffered_end());
+    while !range.is_empty()
+        && let Some(block) = automation
+    {
+        let end = range.end.min(block.buffered_end());
         if range.start >= end {
+            *automation = None;
             break;
         }
-        if automation.mask == PITCH_ONLY {
+        if block.mask == PITCH_ONLY {
             // Pitch Bendだけの区間は、音色設定の複製・比較を必要としない。
-            let bend = &mut automation.points[parameters::PITCH_BEND_INDEX];
+            let bend = &mut block.points[parameters::PITCH_BEND_INDEX];
             for offset in range.start..end {
                 synth.set_pitch_bend(bend.value_at(offset));
                 nonzero |= write(offset as usize, synth.generate_sample());
@@ -1169,7 +1177,7 @@ fn generate_output_samples(
         } else {
             let values = values.get_or_insert_with(|| synth.parameters());
             for offset in range.start..end {
-                apply_parameters(plugin, synth, automation, offset, values);
+                apply_parameters(plugin, synth, block, offset, values);
                 nonzero |= write(offset as usize, synth.generate_sample());
             }
         }
