@@ -591,7 +591,7 @@ impl Voice {
         }
     }
 
-    /// 先頭で音程と変調量0を反映済み。両AHDSRとフィルタ履歴は毎サンプル進める。
+    /// 先頭で音程と変調量0を反映済み。途中の値を使わないカットオフ用AHDSRを先に進める。
     fn generate_fixed_filter_samples(
         &mut self,
         sample_rate: f64,
@@ -602,6 +602,7 @@ impl Voice {
         if output.is_empty() {
             return;
         }
+        self.state.cutoff_envelope.advance_samples(output.len());
         let filter_type = self.state.filter_type;
         let prepared = self.state.filter.prepare_fixed(
             filter_type,
@@ -798,7 +799,8 @@ impl Voice {
         mono_gains: &[f64; 2],
         shared_cutoff: Option<&mut CutoffRatioCache>,
     ) -> [f64; 2] {
-        if sample_rate != self.state.sample_rate {
+        // 固定区間はレートの一致を確認し、カットオフ用AHDSRを進めてから呼び出す。
+        if !FIXED && sample_rate != self.state.sample_rate {
             if !(sample_rate.is_finite() & (sample_rate > 0.0)) {
                 return [0.0; 2];
             }
@@ -819,18 +821,19 @@ impl Voice {
             );
         }
         let amplitude = self.state.envelope.generate_sample();
-        let level = self.state.cutoff_envelope.generate_sample();
-        let cents = level * self.state.velocity_cutoff_amount;
-        // バイパス中もEnvelopeは進め、有効化したサンプルで現在値の倍率を求める。
-        if !FIXED
-            && !matches!(self.state.filter_type, FilterType::None)
-            && cents != self.state.cutoff_modulation.0
-        {
-            let ratio = match shared_cutoff {
-                Some(cache) => cache.ratio(cents),
-                None => 2.0_f64.powf(cents / 1200.0),
-            };
-            self.state.cutoff_modulation = (cents, ratio);
+        if !FIXED {
+            // バイパス中もEnvelopeは進め、有効化したサンプルで現在値の倍率を求める。
+            let level = self.state.cutoff_envelope.generate_sample();
+            let cents = level * self.state.velocity_cutoff_amount;
+            if !matches!(self.state.filter_type, FilterType::None)
+                && cents != self.state.cutoff_modulation.0
+            {
+                let ratio = match shared_cutoff {
+                    Some(cache) => cache.ratio(cents),
+                    None => 2.0_f64.powf(cents / 1200.0),
+                };
+                self.state.cutoff_modulation = (cents, ratio);
+            }
         }
         let active = self.state.envelope.is_active();
         let mono = std::slice::from_ref(mono_gains);
@@ -886,7 +889,9 @@ impl Voice {
             )
         };
         self.state.envelope.update_sample();
-        self.state.cutoff_envelope.update_sample();
+        if !FIXED {
+            self.state.cutoff_envelope.update_sample();
+        }
         if !PREPARED && active {
             self.update_pitch_sample();
         }
@@ -918,6 +923,7 @@ mod tests {
         // 音量停止の1サンプル後にカットオフのreleaseが終わる。
         serial.set_cutoff_envelope(
             EnvelopeParameters {
+                attack_ms: 5.0, // 再発音までの192サンプルを超えるattack。
                 release_ms: 1.0 / 48.0,
                 ..shape
             },
@@ -926,7 +932,7 @@ mod tests {
         serial.set_filter(FilterType::LowPass2, 1200.0, 2.0);
         let mut series = serial.clone();
         let mut cached = serial.clone();
-        for block in 0..14 {
+        for block in 0..16 {
             for voice in [&mut serial, &mut series, &mut cached] {
                 match block {
                     1 | 8 => voice.note_off(note),
@@ -939,9 +945,14 @@ mod tests {
                     10 => voice.set_cutoff_amount(1200.0),
                     // 無変調・消音中に進んだOsc2の位相とOsc3の乱数を変調音で照合する。
                     11 | 13 => voice.set_phase_modulation([0.35, 0.25]),
-                    12 => {
+                    12 | 14 => {
                         voice.set_phase_modulation([0.0; 2]);
                         voice.set_cutoff_amount(0.0);
+                    }
+                    // 変調の再開と同時に再発音し、直前の値からattackを始める。
+                    15 => {
+                        voice.set_cutoff_amount(1200.0);
+                        assert!(voice.note_on(note, 0.0, 1.0));
                     }
                     _ => assert!(voice.note_on(note, 0.0, 1.0)),
                 }
@@ -953,6 +964,11 @@ mod tests {
             cached.generate_cached_samples(rate, &gains, &[1.0; 2], &mut b, &mut caches);
             let expected: [_; 32] =
                 std::array::from_fn(|_| serial.generate_sample(rate, &gains, &[1.0; 2]));
+            if block == 10 || block == 15 {
+                let cents = serial.state.cutoff_modulation.0;
+                assert_eq!(series.state.cutoff_modulation.0, cents);
+                assert_eq!(cached.state.cutoff_modulation.0, cents);
+            }
             for output in [a, b] {
                 if block == 3 {
                     assert_eq!(output, [[0.0; 2]; 32]);

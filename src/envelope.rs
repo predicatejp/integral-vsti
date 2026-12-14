@@ -253,6 +253,24 @@ impl Envelope {
         }
     }
 
+    /// 途中の値を使わない区間を進める。同じ段の中なら区間直後の値だけを求める。
+    pub(super) fn advance_samples(&mut self, count: usize) {
+        if count == 0 || self.state.input.is_none() {
+            return;
+        }
+        let count = count as u64;
+        if self.state.pending != 0 || self.state.remaining <= count {
+            for _ in 0..count {
+                self.generate_sample();
+                self.update_sample();
+            }
+        } else if self.state.active {
+            self.state.elapsed_samples = self.state.elapsed_samples.saturating_add(count);
+            self.state.remaining -= count;
+            self.update_segment_sample();
+        }
+    }
+
     /// 元のvalue_validatedと同じ演算順で、現在段の1つのランプだけを求める。
     #[inline]
     fn update_segment_sample(&mut self) {
@@ -615,6 +633,32 @@ mod tests {
                     assert!((actual - expected).abs() < 1e-11);
                     envelope.update_sample();
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn advancing_without_output_preserves_segment_boundaries_and_release() {
+        for rate in [1000.0, 1000.5] {
+            let mut serial = Envelope::new();
+            serial.set_input(&PARAMETERS, rate, 1.0);
+            serial.note_on();
+            let mut batched = serial;
+            // 33サンプルずつ進めると100msの段境界の直前にも止まる。
+            for block in 0..17 {
+                if block == 12 {
+                    serial.note_off();
+                    batched.note_off();
+                }
+                batched.advance_samples(33);
+                for _ in 0..33 {
+                    serial.generate_sample();
+                    serial.update_sample();
+                }
+                assert_eq!(batched.state.current_value, serial.state.current_value);
+                assert_eq!(batched.state.elapsed_samples, serial.state.elapsed_samples);
+                assert_eq!(batched.state.remaining, serial.state.remaining);
+                assert_eq!(batched.is_active(), serial.is_active());
             }
         }
     }
