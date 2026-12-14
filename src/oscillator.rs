@@ -336,64 +336,92 @@ impl Oscillator {
             return 0;
         }
         debug_assert!(!SINGLE || self.state.rendered_count == 1);
-        if !UNMODULATED && input.phase_modulated && input.waveform != Waveform::Noise {
-            self.generate_antialiased_sample::<OUTPUT, SINGLE>(input, values);
-        } else {
-            self.generate_unmodulated_sample::<OUTPUT, SINGLE>(input.waveform, values);
-        }
+        self.generate_waveform_sample::<OUTPUT, SINGLE, UNMODULATED>(input, values);
         self.update_sample::<SINGLE>();
         if SINGLE { 1 } else { self.state.rendered_count }
     }
 
-    /// 消音中もNoiseの乱数を進め、周期波では不要な波形読出しを省く。
+    /// 位相変調は読出し位置だけへ適用する。Noiseはユニゾンごとに乱数を一つ進める。
     #[inline(always)]
-    fn generate_unmodulated_sample<const OUTPUT: bool, const SINGLE: bool>(
+    fn generate_waveform_sample<const OUTPUT: bool, const SINGLE: bool, const UNMODULATED: bool>(
         &mut self,
-        waveform: Waveform,
+        input: &OscillatorInput,
         values: &mut [f64; 7],
     ) {
-        self.state.valid = false;
-        let count = if SINGLE { 1 } else { self.state.rendered_count };
-        if waveform == Waveform::Noise {
-            for value in &mut values[..count] {
-                let noise = self.state.noise.next_f64();
-                if OUTPUT {
-                    *value = 2.0 * noise - 1.0;
+        match input.waveform {
+            Waveform::Noise => {
+                self.state.valid = false;
+                let count = if SINGLE { 1 } else { self.state.rendered_count };
+                for value in &mut values[..count] {
+                    let noise = self.state.noise.next_f64();
+                    if OUTPUT {
+                        *value = 2.0 * noise - 1.0;
+                    }
                 }
             }
-        } else if OUTPUT {
-            if waveform == Waveform::Sine {
-                for (value, &phase) in values[..count].iter_mut().zip(&self.state.phases) {
-                    *value = sine_sample(phase);
-                }
-            } else {
-                self.generate_bandlimited_sample::<SINGLE>(waveform, values);
+            Waveform::Sine => {
+                self.generate_periodic_sample::<false, OUTPUT, SINGLE, UNMODULATED>(input, values)
             }
+            _ => self.generate_bandlimited_sample::<OUTPUT, SINGLE, UNMODULATED>(input, values),
         }
     }
 
     // 帯域別のループを分離してSine/Noiseを小さく保ち、ユニゾンごとの関数呼出しを省く。
     #[inline(never)]
-    fn generate_bandlimited_sample<const SINGLE: bool>(
+    fn generate_bandlimited_sample<
+        const OUTPUT: bool,
+        const SINGLE: bool,
+        const UNMODULATED: bool,
+    >(
         &mut self,
-        waveform: Waveform,
+        input: &OscillatorInput,
+        values: &mut [f64; 7],
+    ) {
+        self.generate_periodic_sample::<true, OUTPUT, SINGLE, UNMODULATED>(input, values)
+    }
+
+    /// 波形別に展開する周期波の読出し。位相変調の処理は両経路で共通にする。
+    #[inline(always)]
+    fn generate_periodic_sample<
+        const BANDED: bool,
+        const OUTPUT: bool,
+        const SINGLE: bool,
+        const UNMODULATED: bool,
+    >(
+        &mut self,
+        input: &OscillatorInput,
         values: &mut [f64; 7],
     ) {
         let count = if SINGLE { 1 } else { self.state.rendered_count };
-        let pairs = count / 2;
-        for pair in 0..pairs {
-            let k = pair * 2;
-            let sample = wavetable::Selection::generate_pair_sample(
-                &self.state.bands[k],
-                &self.state.bands[k + 1],
-                waveform,
-                [self.state.phases[k], self.state.phases[k + 1]],
-            );
-            values[k..k + 2].copy_from_slice(&sample);
+        if !UNMODULATED && input.phase_modulated {
+            self.generate_antialiased_sample::<OUTPUT, SINGLE>(input, values);
+            return;
         }
-        if count % 2 != 0 {
-            let k = count - 1;
-            values[k] = self.state.bands[k].generate_sample(waveform, self.state.phases[k]);
+        self.state.valid = false;
+        if !OUTPUT {
+            return;
+        }
+        if BANDED {
+            let pairs = count / 2;
+            for pair in 0..pairs {
+                let k = pair * 2;
+                let sample = wavetable::Selection::generate_pair_sample(
+                    &self.state.bands[k],
+                    &self.state.bands[k + 1],
+                    input.waveform,
+                    [self.state.phases[k], self.state.phases[k + 1]],
+                );
+                values[k..k + 2].copy_from_slice(&sample);
+            }
+            if count % 2 != 0 {
+                let k = count - 1;
+                values[k] =
+                    self.state.bands[k].generate_sample(input.waveform, self.state.phases[k]);
+            }
+        } else {
+            for (value, &phase) in values[..count].iter_mut().zip(&self.state.phases) {
+                *value = sine_sample(phase);
+            }
         }
     }
 

@@ -730,7 +730,7 @@ impl Voice {
 
     /// 配送先が固定の3発振器を同じ処理で生成し、次の発振器への変調を返す。
     #[inline(always)]
-    fn generate_oscillator_sample<const I: usize, const PREPARED: bool>(
+    fn generate_oscillator_sample<const I: usize, const PREPARED: bool, const FIXED: bool>(
         &mut self,
         sample_rate: f64,
         panning: &[[f64; 2]],
@@ -738,19 +738,18 @@ impl Voice {
         values: &mut [f64; 7],
         sample: &mut [f64; 2],
     ) -> f64 {
-        let depth = if PREPARED || I == 0 {
+        let depth = if FIXED || I == 0 {
             0.0
         } else {
             self.state.phase_depths[I - 1]
         };
         let input = &mut self.state.oscillator_inputs[I];
-        // PREPAREDでは位相変調ありの系列を呼出し元で除外済み。
-        // 発音中は先頭サンプルで設定した入力がそのまま続く。
-        if !PREPARED {
+        // 固定フィルタの系列では位相変調を除外済み。先頭で反映した入力を使う。
+        if !FIXED {
             input.active = true;
             input.phase_modulation = modulation;
             debug_assert!(input.phase_modulated || input.phase_modulation == 0.0);
-            if self.state.oscillators_prepared & (1 << I) == 0 {
+            if !PREPARED && self.state.oscillators_prepared & (1 << I) == 0 {
                 // SAFETY: 定常入力は親とVoiceで検証済み。設定・ノート変更で準備を失効させる。
                 unsafe { self.state.oscillators[I].prepare_sample(input, sample_rate) };
             }
@@ -760,10 +759,10 @@ impl Voice {
             unsafe {
                 if I == 0 {
                     self.state.oscillators[I]
-                        .generate_prepared_sample::<false, false, PREPARED>(input, values);
+                        .generate_prepared_sample::<false, false, FIXED>(input, values);
                 } else {
                     self.state.oscillators[I]
-                        .generate_prepared_sample::<false, true, PREPARED>(input, values);
+                        .generate_prepared_sample::<false, true, FIXED>(input, values);
                 }
             };
             return 0.0;
@@ -773,10 +772,10 @@ impl Voice {
         let count = unsafe {
             if I == 0 {
                 self.state.oscillators[I]
-                    .generate_prepared_sample::<true, false, PREPARED>(input, values)
+                    .generate_prepared_sample::<true, false, FIXED>(input, values)
             } else {
                 self.state.oscillators[I]
-                    .generate_prepared_sample::<true, true, PREPARED>(input, values)
+                    .generate_prepared_sample::<true, true, FIXED>(input, values)
             }
         };
         let modulation = values[0] * depth;
@@ -792,7 +791,7 @@ impl Voice {
     // Windowsの共有入口追加で本体がoutlineされるのを防ぐ。Linuxの既存属性は維持する。
     #[cfg_attr(windows, inline(always))]
     #[cfg_attr(not(windows), inline)]
-    fn generate_one_sample<const PREPARED: bool, const DEFER_FILTER: bool>(
+    fn generate_one_sample<const PREPARED: bool, const FIXED: bool>(
         &mut self,
         sample_rate: f64,
         gains: &PanningGains,
@@ -823,7 +822,7 @@ impl Voice {
         let level = self.state.cutoff_envelope.generate_sample();
         let cents = level * self.state.velocity_cutoff_amount;
         // バイパス中もEnvelopeは進め、有効化したサンプルで現在値の倍率を求める。
-        if !DEFER_FILTER
+        if !FIXED
             && !matches!(self.state.filter_type, FilterType::None)
             && cents != self.state.cutoff_modulation.0
         {
@@ -839,21 +838,21 @@ impl Voice {
         let mut values = [0.0; 7];
         if active {
             // 同じサンプル時刻の生波形をOsc3→Osc2→Osc1へ渡す。
-            let modulation = self.generate_oscillator_sample::<2, PREPARED>(
+            let modulation = self.generate_oscillator_sample::<2, PREPARED, FIXED>(
                 sample_rate,
                 mono,
                 0.0,
                 &mut values,
                 &mut sample,
             );
-            let modulation = self.generate_oscillator_sample::<1, PREPARED>(
+            let modulation = self.generate_oscillator_sample::<1, PREPARED, FIXED>(
                 sample_rate,
                 mono,
                 modulation,
                 &mut values,
                 &mut sample,
             );
-            self.generate_oscillator_sample::<0, PREPARED>(
+            self.generate_oscillator_sample::<0, PREPARED, FIXED>(
                 sample_rate,
                 gains,
                 modulation,
@@ -870,7 +869,7 @@ impl Voice {
             }
         }
         let sample = sample.map(|value| value * amplitude);
-        let output = if DEFER_FILTER {
+        let output = if FIXED {
             sample
         } else {
             self.state.filter.process_sample(
@@ -940,7 +939,10 @@ mod tests {
                     10 => voice.set_cutoff_amount(1200.0),
                     // 無変調・消音中に進んだOsc2の位相とOsc3の乱数を変調音で照合する。
                     11 | 13 => voice.set_phase_modulation([0.35, 0.25]),
-                    12 => voice.set_phase_modulation([0.0; 2]),
+                    12 => {
+                        voice.set_phase_modulation([0.0; 2]);
+                        voice.set_cutoff_amount(0.0);
+                    }
                     _ => assert!(voice.note_on(note, 0.0, 1.0)),
                 }
             }
