@@ -245,7 +245,7 @@ impl SvfStage {
 impl StereoSvfStage {
     /// 左右独立の履歴へ同じ係数を適用し、3種類のステレオ出力を返す。
     #[inline(always)]
-    fn process_prepared_sample(
+    fn process_prepared_sample<const SILENT_INPUT: bool>(
         &mut self,
         samples: [f64; 2],
         coefficients: SvfCoefficients,
@@ -257,14 +257,20 @@ impl StereoSvfStage {
             let s2 = _mm_loadu_pd(self.state.integrators[1].as_ptr());
             let sample = _mm_loadu_pd(samples.as_ptr());
             let g = _mm_set1_pd(coefficients.g);
-            let residual = _mm_fnmadd_pd(_mm_set1_pd(coefficients.damping_plus_g), s1, sample);
-            let high = _mm_mul_pd(
-                _mm_sub_pd(residual, s2),
-                _mm_set1_pd(coefficients.inverse_denominator),
-            );
-            // 微小な残響で更新量がFTZによりゼロになるよう、積分器への加算と乗算を分ける。
-            let band = _mm_add_pd(s1, _mm_mul_pd(g, high));
-            let low = _mm_add_pd(s2, _mm_mul_pd(g, band));
+            let damping = _mm_set1_pd(coefficients.damping_plus_g);
+            let scale = _mm_set1_pd(coefficients.inverse_denominator);
+            let (high, band, low) = if SILENT_INPUT {
+                // 残響では積分器へ加算する前に微小な積がFTZでゼロになる丸めを保つ。
+                let residual = _mm_sub_pd(sample, _mm_mul_pd(damping, s1));
+                let high = _mm_mul_pd(_mm_sub_pd(residual, s2), scale);
+                let band = _mm_add_pd(s1, _mm_mul_pd(g, high));
+                (high, band, _mm_add_pd(s2, _mm_mul_pd(g, band)))
+            } else {
+                let residual = _mm_fnmadd_pd(damping, s1, sample);
+                let high = _mm_mul_pd(_mm_sub_pd(residual, s2), scale);
+                let band = _mm_fmadd_pd(g, high, s1);
+                (high, band, _mm_fmadd_pd(g, band, s2))
+            };
             let two = _mm_set1_pd(2.0);
             let a = _mm_sub_pd(_mm_mul_pd(two, band), s1);
             let b = _mm_sub_pd(_mm_mul_pd(two, low), s2);
@@ -460,15 +466,31 @@ impl Filter {
         count: usize,
         output_index: usize,
     ) -> [f64; 2] {
+        // 第2段には第1段の残響が入るため、両段とも元の入力で判定する。
+        if samples == [0.0; 2] {
+            self.process_response_sample::<true>(samples, coefficients, count, output_index)
+        } else {
+            self.process_response_sample::<false>(samples, coefficients, count, output_index)
+        }
+    }
+
+    #[inline]
+    fn process_response_sample<const SILENT_INPUT: bool>(
+        &mut self,
+        samples: [f64; 2],
+        coefficients: SvfCoefficients,
+        count: usize,
+        output_index: usize,
+    ) -> [f64; 2] {
         match output_index {
-            0 => self.process_selected_sample::<0>(samples, coefficients, count),
-            1 => self.process_selected_sample::<1>(samples, coefficients, count),
-            _ => self.process_selected_sample::<2>(samples, coefficients, count),
+            0 => self.process_selected_sample::<0, SILENT_INPUT>(samples, coefficients, count),
+            1 => self.process_selected_sample::<1, SILENT_INPUT>(samples, coefficients, count),
+            _ => self.process_selected_sample::<2, SILENT_INPUT>(samples, coefficients, count),
         }
     }
 
     #[inline(always)]
-    fn process_selected_sample<const OUTPUT: usize>(
+    fn process_selected_sample<const OUTPUT: usize, const SILENT_INPUT: bool>(
         &mut self,
         samples: [f64; 2],
         coefficients: SvfCoefficients,
@@ -476,7 +498,7 @@ impl Filter {
     ) -> [f64; 2] {
         let mut output = samples;
         for stage in &mut self.state.stages[..count] {
-            let result = stage.process_prepared_sample(output, coefficients);
+            let result = stage.process_prepared_sample::<SILENT_INPUT>(output, coefficients);
             output = [result.low, result.high, result.band][OUTPUT];
         }
         output
