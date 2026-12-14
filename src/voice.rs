@@ -664,7 +664,10 @@ impl Voice {
                         // activeはtrue→falseだけ、変調は有限のi32範囲内。
                         unsafe {
                             self.state.oscillators[i]
-                                .generate_prepared_sample::<false, false>(input, &mut values);
+                                .generate_prepared_sample::<false, false, false>(
+                                    input,
+                                    &mut values,
+                                );
                         }
                         *phase_modulation = 0.0;
                     }
@@ -675,7 +678,7 @@ impl Voice {
                         // SAFETY: 上と同じ準備済みの定常入力と発音期間を使う。
                         let count = unsafe {
                             self.state.oscillators[i]
-                                .generate_prepared_sample::<true, false>(input, &mut values)
+                                .generate_prepared_sample::<true, false, false>(input, &mut values)
                         };
                         modulation[n] = values[0] * depths[i];
                         if gain != 0.0 {
@@ -741,10 +744,9 @@ impl Voice {
             self.state.phase_depths[I - 1]
         };
         let input = &mut self.state.oscillator_inputs[I];
-        if PREPARED {
-            // 位相変調ありの系列は別経路。発音中は先頭サンプルの入力がそのまま続く。
-            debug_assert!(input.active && !input.phase_modulated && input.phase_modulation == 0.0);
-        } else {
+        // PREPAREDでは位相変調ありの系列を呼出し元で除外済み。
+        // 発音中は先頭サンプルで設定した入力がそのまま続く。
+        if !PREPARED {
             input.active = true;
             input.phase_modulation = modulation;
             debug_assert!(input.phase_modulated || input.phase_modulation == 0.0);
@@ -758,10 +760,10 @@ impl Voice {
             unsafe {
                 if I == 0 {
                     self.state.oscillators[I]
-                        .generate_prepared_sample::<false, false>(input, values);
+                        .generate_prepared_sample::<false, false, PREPARED>(input, values);
                 } else {
                     self.state.oscillators[I]
-                        .generate_prepared_sample::<false, true>(input, values);
+                        .generate_prepared_sample::<false, true, PREPARED>(input, values);
                 }
             };
             return 0.0;
@@ -770,9 +772,11 @@ impl Voice {
         // Osc2/3のUnisonは常に1として設定する。
         let count = unsafe {
             if I == 0 {
-                self.state.oscillators[I].generate_prepared_sample::<true, false>(input, values)
+                self.state.oscillators[I]
+                    .generate_prepared_sample::<true, false, PREPARED>(input, values)
             } else {
-                self.state.oscillators[I].generate_prepared_sample::<true, true>(input, values)
+                self.state.oscillators[I]
+                    .generate_prepared_sample::<true, true, PREPARED>(input, values)
             }
         };
         let modulation = values[0] * depth;

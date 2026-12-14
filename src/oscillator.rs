@@ -274,7 +274,7 @@ impl Oscillator {
         unsafe {
             self.prepare_sample(input, sample_rate);
             let mut values = [0.0; 7];
-            let count = self.generate_prepared_sample::<OUTPUT, false>(input, &mut values);
+            let count = self.generate_prepared_sample::<OUTPUT, false, false>(input, &mut values);
             OscillatorSample { values, count }
         }
     }
@@ -315,93 +315,85 @@ impl Oscillator {
     /// activeがfalseからtrueへ変わる場合は、改めてprepare_sampleで準備すること。
     /// phase_modulationは変化してよいが、有限のi32範囲内であること。
     /// SINGLE=trueでは発音中の実発音数が1であること。
-    #[inline]
-    pub(super) unsafe fn generate_prepared_sample<const OUTPUT: bool, const SINGLE: bool>(
+    /// UNMODULATED=trueでは発音中かつ位相変調が無効であること。
+    #[inline(always)]
+    pub(super) unsafe fn generate_prepared_sample<
+        const OUTPUT: bool,
+        const SINGLE: bool,
+        const UNMODULATED: bool,
+    >(
         &mut self,
         input: &OscillatorInput,
         values: &mut [f64; 7],
     ) -> usize {
         debug_assert!(input.is_valid());
-        if !input.active {
+        debug_assert!(
+            !UNMODULATED
+                || (input.active && !input.phase_modulated && input.phase_modulation == 0.0)
+        );
+        if !UNMODULATED && !input.active {
             self.state.valid = false;
             return 0;
         }
         debug_assert!(!SINGLE || self.state.rendered_count == 1);
-        self.generate_waveform_sample::<OUTPUT, SINGLE>(input, values);
+        if !UNMODULATED && input.phase_modulated && input.waveform != Waveform::Noise {
+            self.generate_antialiased_sample::<OUTPUT, SINGLE>(input, values);
+        } else {
+            self.generate_unmodulated_sample::<OUTPUT, SINGLE>(input.waveform, values);
+        }
         self.update_sample::<SINGLE>();
         if SINGLE { 1 } else { self.state.rendered_count }
     }
 
-    /// 位相変調は読出し位置だけへ適用する。Noiseはユニゾンごとに乱数を一つ進める。
+    /// 消音中もNoiseの乱数を進め、周期波では不要な波形読出しを省く。
     #[inline(always)]
-    fn generate_waveform_sample<const OUTPUT: bool, const SINGLE: bool>(
+    fn generate_unmodulated_sample<const OUTPUT: bool, const SINGLE: bool>(
         &mut self,
-        input: &OscillatorInput,
+        waveform: Waveform,
         values: &mut [f64; 7],
     ) {
-        match input.waveform {
-            Waveform::Noise => {
-                self.state.valid = false;
-                let count = if SINGLE { 1 } else { self.state.rendered_count };
-                for value in &mut values[..count] {
-                    let noise = self.state.noise.next_f64();
-                    if OUTPUT {
-                        *value = 2.0 * noise - 1.0;
-                    }
+        self.state.valid = false;
+        let count = if SINGLE { 1 } else { self.state.rendered_count };
+        if waveform == Waveform::Noise {
+            for value in &mut values[..count] {
+                let noise = self.state.noise.next_f64();
+                if OUTPUT {
+                    *value = 2.0 * noise - 1.0;
                 }
             }
-            Waveform::Sine => self.generate_periodic_sample::<false, OUTPUT, SINGLE>(input, values),
-            _ => self.generate_bandlimited_sample::<OUTPUT, SINGLE>(input, values),
+        } else if OUTPUT {
+            if waveform == Waveform::Sine {
+                for (value, &phase) in values[..count].iter_mut().zip(&self.state.phases) {
+                    *value = sine_sample(phase);
+                }
+            } else {
+                self.generate_bandlimited_sample::<SINGLE>(waveform, values);
+            }
         }
     }
 
     // 帯域別のループを分離してSine/Noiseを小さく保ち、ユニゾンごとの関数呼出しを省く。
     #[inline(never)]
-    fn generate_bandlimited_sample<const OUTPUT: bool, const SINGLE: bool>(
+    fn generate_bandlimited_sample<const SINGLE: bool>(
         &mut self,
-        input: &OscillatorInput,
-        values: &mut [f64; 7],
-    ) {
-        self.generate_periodic_sample::<true, OUTPUT, SINGLE>(input, values)
-    }
-
-    /// 波形別に展開する周期波の読出し。位相変調の処理は両経路で共通にする。
-    #[inline(always)]
-    fn generate_periodic_sample<const BANDED: bool, const OUTPUT: bool, const SINGLE: bool>(
-        &mut self,
-        input: &OscillatorInput,
+        waveform: Waveform,
         values: &mut [f64; 7],
     ) {
         let count = if SINGLE { 1 } else { self.state.rendered_count };
-        if input.phase_modulated {
-            self.generate_antialiased_sample::<OUTPUT, SINGLE>(input, values);
-            return;
+        let pairs = count / 2;
+        for pair in 0..pairs {
+            let k = pair * 2;
+            let sample = wavetable::Selection::generate_pair_sample(
+                &self.state.bands[k],
+                &self.state.bands[k + 1],
+                waveform,
+                [self.state.phases[k], self.state.phases[k + 1]],
+            );
+            values[k..k + 2].copy_from_slice(&sample);
         }
-        self.state.valid = false;
-        if !OUTPUT {
-            return;
-        }
-        if BANDED {
-            let pairs = count / 2;
-            for pair in 0..pairs {
-                let k = pair * 2;
-                let sample = wavetable::Selection::generate_pair_sample(
-                    &self.state.bands[k],
-                    &self.state.bands[k + 1],
-                    input.waveform,
-                    [self.state.phases[k], self.state.phases[k + 1]],
-                );
-                values[k..k + 2].copy_from_slice(&sample);
-            }
-            if count % 2 != 0 {
-                let k = count - 1;
-                values[k] =
-                    self.state.bands[k].generate_sample(input.waveform, self.state.phases[k]);
-            }
-        } else {
-            for (value, &phase) in values[..count].iter_mut().zip(&self.state.phases) {
-                *value = sine_sample(phase);
-            }
+        if count % 2 != 0 {
+            let k = count - 1;
+            values[k] = self.state.bands[k].generate_sample(waveform, self.state.phases[k]);
         }
     }
 
@@ -555,7 +547,7 @@ mod tests {
                 // SAFETY: inputとrateは有効で、実発音数は常に1。
                 let count = unsafe {
                     single.prepare_sample(&input, rate);
-                    single.generate_prepared_sample::<true, true>(&input, &mut values)
+                    single.generate_prepared_sample::<true, true, false>(&input, &mut values)
                 };
                 assert_eq!(count, expected.count);
                 for (a, b) in values[..count].iter().zip(&expected.values) {
@@ -568,7 +560,7 @@ mod tests {
                 reference.advance_sample(&input, rate);
                 // SAFETY: 直前から同じ定常入力を保ち、実発音数も1。
                 unsafe {
-                    single.generate_prepared_sample::<false, true>(&input, &mut values);
+                    single.generate_prepared_sample::<false, true, false>(&input, &mut values);
                 }
             }
         }
