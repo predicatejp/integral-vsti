@@ -535,7 +535,7 @@ impl Oscillator {
         {
             // 増分は[0, 1)、和は[0, 2)。周期境界を1回だけ補正する。
             let next = *phase + increment;
-            *phase = next - f64::from((next >= 1.0) as u8);
+            *phase = next - if next >= 1.0 { 1.0 } else { 0.0 };
         }
     }
 }
@@ -709,6 +709,7 @@ mod tests {
                 };
                 let expected = single.generate_sample(&individual, rate);
                 assert_eq!(actual.values[k], expected.values[0]);
+                assert_eq!(combined.state.phases[k], single.state.phases[0]);
             }
         }
     }
