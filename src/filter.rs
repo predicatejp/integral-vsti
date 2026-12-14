@@ -152,7 +152,7 @@ impl Svf {
         parameters: &FilterParameters,
         sample_rate: f64,
     ) -> SvfOutput {
-        if !valid_input(sample, parameters, sample_rate) {
+        if !(sample.is_finite() & valid_settings(parameters, sample_rate)) {
             return SvfOutput::default();
         }
         // 厳密に無入力・無履歴のときだけ省略する。微小な通常数の残響は打ち切らない。
@@ -295,11 +295,8 @@ impl StereoSvfStage {
     }
 }
 
-fn valid_input(sample: f64, parameters: &FilterParameters, sample_rate: f64) -> bool {
-    sample.is_finite()
-        & parameters.is_valid()
-        & sample_rate.is_finite()
-        & (sample_rate >= MIN_SAMPLE_RATE)
+fn valid_settings(parameters: &FilterParameters, sample_rate: f64) -> bool {
+    parameters.is_valid() & sample_rate.is_finite() & (sample_rate >= MIN_SAMPLE_RATE)
 }
 
 /// SVFの外側で出力を選択し、必要な段数だけ直列接続するコンポーネント。
@@ -309,6 +306,13 @@ pub struct FilterState {
     stages: [StereoSvfStage; 2],
     /// 全段・左右で共用する係数cache。
     cache: SvfCoefficientCache,
+}
+
+/// 先頭サンプルと同じフィルタ設定が続く間だけ使う。
+pub(super) struct PreparedFilter {
+    coefficients: SvfCoefficients,
+    count: usize,
+    output_index: usize,
 }
 
 /// Filterの処理を担当し、専用のStateを所有するコンポーネント。
@@ -365,6 +369,46 @@ impl Filter {
         }
     }
 
+    /// 区間の先頭を通常処理した後、同じ設定で続くサンプルの係数と段数を確定する。
+    pub(super) fn prepare_fixed(
+        &mut self,
+        filter_type: FilterType,
+        parameters: &FilterParameters,
+        sample_rate: f64,
+    ) -> Option<PreparedFilter> {
+        if matches!(filter_type, FilterType::None) || !valid_settings(parameters, sample_rate) {
+            return None;
+        }
+        // 先頭が無音かつ履歴ゼロなら、まだ現在の係数を準備していない。
+        let coefficients = self
+            .state
+            .cache
+            .prepare_coefficients(parameters, sample_rate);
+        let kind = filter_type as usize - 1;
+        Some(PreparedFilter {
+            coefficients,
+            count: 1 + (kind & 1),
+            output_index: kind / 2,
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn process_prepared_sample(
+        &mut self,
+        samples: [f64; 2],
+        prepared: &PreparedFilter,
+    ) -> [f64; 2] {
+        if !(samples[0].is_finite() & samples[1].is_finite()) {
+            return [0.0; 2];
+        }
+        self.process_stages_sample(
+            samples,
+            prepared.coefficients,
+            prepared.count,
+            prepared.output_index,
+        )
+    }
+
     #[inline(always)]
     pub fn process_sample(
         &mut self,
@@ -382,7 +426,10 @@ impl Filter {
             }
             return samples;
         }
-        if !(valid_input(samples[0], parameters, sample_rate) & samples[1].is_finite()) {
+        if !(valid_settings(parameters, sample_rate)
+            & samples[0].is_finite()
+            & samples[1].is_finite())
+        {
             return [0.0; 2];
         }
         let kind = filter_type as usize - 1;
@@ -406,6 +453,17 @@ impl Filter {
             .state
             .cache
             .prepare_coefficients(parameters, sample_rate);
+        self.process_stages_sample(samples, coefficients, count, output_index)
+    }
+
+    #[inline(always)]
+    fn process_stages_sample(
+        &mut self,
+        samples: [f64; 2],
+        coefficients: SvfCoefficients,
+        count: usize,
+        output_index: usize,
+    ) -> [f64; 2] {
         match output_index {
             0 => self.process_selected_sample::<0>(samples, coefficients, count),
             1 => self.process_selected_sample::<1>(samples, coefficients, count),
@@ -448,6 +506,34 @@ mod tests {
         FilterType::BandPass1,
         FilterType::BandPass2,
     ];
+
+    #[test]
+    fn fixed_series_preserves_response_and_history_across_changes() {
+        let mut series = Filter::new();
+        let mut reference = Filter::new();
+        for kind in TYPES {
+            let mut samples = [[0.0; 2]; 17];
+            samples[1] = [0.25, -0.5];
+            samples[5] = [f64::NAN, 1.0];
+            let expected =
+                samples.map(|s| reference.process_sample(s, kind, &TEST_PARAMETERS, 48_000.0));
+            samples[0] = series.process_sample(samples[0], kind, &TEST_PARAMETERS, 48_000.0);
+            let prepared = series
+                .prepare_fixed(kind, &TEST_PARAMETERS, 48_000.0)
+                .unwrap();
+            for sample in &mut samples[1..] {
+                *sample = series.process_prepared_sample(*sample, &prepared);
+            }
+            assert_eq!(samples[5], [0.0; 2]);
+            let mut signal = 0.0;
+            let mut error = 0.0;
+            for (value, target) in samples.iter().flatten().zip(expected.iter().flatten()) {
+                signal += target * target;
+                error += (value - target).powi(2);
+            }
+            assert!(signal > 0.0 && error <= signal * 1e-8, "{kind:?}");
+        }
+    }
 
     #[test]
     fn stereo_channels_share_coefficients_but_not_history() {
