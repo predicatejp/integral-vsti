@@ -253,6 +253,14 @@ impl Envelope {
         }
     }
 
+    /// 次の区間がHold・Sustain・停止中のいずれかに収まる場合に、その値を返す。
+    pub(super) fn constant_value(&self, count: usize) -> Option<f64> {
+        (self.state.pending == 0
+            && self.state.remaining > count as u64
+            && (!self.state.active || self.state.segment == Segment::Constant))
+            .then_some(self.state.current_value)
+    }
+
     /// 途中の値を使わない区間を進める。同じ段の中なら区間直後の値だけを求める。
     pub(super) fn advance_samples(&mut self, count: usize) {
         if count == 0 || self.state.input.is_none() {

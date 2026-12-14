@@ -482,17 +482,30 @@ impl Voice {
         self.state.filter.process_tail_samples(
             output,
             self.state.filter_type,
-            &self.fixed_filter_parameters(),
+            &self.filter_parameters(),
             sample_rate,
         );
     }
 
-    fn fixed_filter_parameters(&self) -> FilterParameters {
+    fn filter_parameters(&self) -> FilterParameters {
         FilterParameters {
-            cutoff_hz: (self.state.oscillator_inputs[0].frequency_hz * self.state.cutoff_ratio)
+            cutoff_hz: (self.state.oscillator_inputs[0].frequency_hz
+                * self.state.cutoff_ratio
+                * self.state.cutoff_modulation.1)
                 .min(f64::MAX),
             resonance_q: self.state.resonance_q,
         }
+    }
+
+    /// 先頭の更新で段が切り替わる場合があるため、先頭に適用した変調量とも照合する。
+    fn has_fixed_cutoff(&self, count: usize) -> bool {
+        let amount = self.state.velocity_cutoff_amount;
+        amount == 0.0
+            || self
+                .state
+                .cutoff_envelope
+                .constant_value(count)
+                .is_some_and(|level| level * amount == self.state.cutoff_modulation.0)
     }
 
     /// 定常入力が同じ区間の先頭で必要な準備を済ませ、残りのサンプルを生成する。
@@ -529,7 +542,7 @@ impl Voice {
                 );
                 return;
             }
-            if self.state.velocity_cutoff_amount == 0.0 && sample_rate == self.state.sample_rate {
+            if self.has_fixed_cutoff(rest.len()) && sample_rate == self.state.sample_rate {
                 self.generate_fixed_filter_samples(sample_rate, gains, mono_gains, rest);
                 return;
             }
@@ -576,7 +589,7 @@ impl Voice {
                 );
                 return;
             }
-            if self.state.velocity_cutoff_amount == 0.0 && sample_rate == self.state.sample_rate {
+            if self.has_fixed_cutoff(rest.len()) && sample_rate == self.state.sample_rate {
                 self.generate_fixed_filter_samples(sample_rate, gains, mono_gains, rest);
                 return;
             }
@@ -591,7 +604,7 @@ impl Voice {
         }
     }
 
-    /// 先頭で音程と変調量0を反映済み。途中の値を使わないカットオフ用AHDSRを先に進める。
+    /// 先頭で音程と変調量を反映済み。途中の値を使わないカットオフ用AHDSRを先に進める。
     fn generate_fixed_filter_samples(
         &mut self,
         sample_rate: f64,
@@ -604,11 +617,10 @@ impl Voice {
         }
         self.state.cutoff_envelope.advance_samples(output.len());
         let filter_type = self.state.filter_type;
-        let prepared = self.state.filter.prepare_fixed(
-            filter_type,
-            &self.fixed_filter_parameters(),
-            sample_rate,
-        );
+        let prepared =
+            self.state
+                .filter
+                .prepare_fixed(filter_type, &self.filter_parameters(), sample_rate);
         for sample in output {
             let input =
                 self.generate_one_sample::<true, true>(sample_rate, gains, mono_gains, None);
@@ -716,13 +728,7 @@ impl Voice {
                 *sample = self.state.filter.process_sample(
                     sample.map(|value| value * amplitudes[n]),
                     self.state.filter_type,
-                    &FilterParameters {
-                        cutoff_hz: (self.state.oscillator_inputs[0].frequency_hz
-                            * self.state.cutoff_ratio
-                            * self.state.cutoff_modulation.1)
-                            .min(f64::MAX),
-                        resonance_q: self.state.resonance_q,
-                    },
+                    &self.filter_parameters(),
                     sample_rate,
                 );
             }
@@ -878,13 +884,7 @@ impl Voice {
             self.state.filter.process_sample(
                 sample,
                 self.state.filter_type,
-                &FilterParameters {
-                    cutoff_hz: (self.state.oscillator_inputs[0].frequency_hz
-                        * self.state.cutoff_ratio
-                        * self.state.cutoff_modulation.1)
-                        .min(f64::MAX),
-                    resonance_q: self.state.resonance_q,
-                },
+                &self.filter_parameters(),
                 sample_rate,
             )
         };
@@ -932,10 +932,10 @@ mod tests {
         serial.set_filter(FilterType::LowPass2, 1200.0, 2.0);
         let mut series = serial.clone();
         let mut cached = serial.clone();
-        for block in 0..16 {
+        for block in 0..22 {
             for voice in [&mut serial, &mut series, &mut cached] {
                 match block {
-                    1 | 8 => voice.note_off(note),
+                    1 | 8 | 20 => voice.note_off(note),
                     2 => {} // 残響だけが続く。
                     3 => voice.stop(),
                     5 => voice.set_cutoff_amount(0.0),
@@ -954,6 +954,28 @@ mod tests {
                         voice.set_cutoff_amount(1200.0);
                         assert!(voice.note_on(note, 0.0, 1.0));
                     }
+                    // 先頭の1サンプルでAttackとReleaseが終わる。音量はRelease後も続く。
+                    16 => {
+                        voice.set_parameters(
+                            Waveform::Sine,
+                            DEFAULT_ENVELOPE,
+                            1,
+                            0.0,
+                            PhaseMode::Keep,
+                        );
+                        voice.set_cutoff_envelope(
+                            EnvelopeParameters {
+                                attack_ms: 1.0 / 48.0,
+                                hold_ms: 1.5,
+                                decay_ms: 0.0,
+                                sustain: 0.25,
+                                release_ms: 1.0 / 48.0,
+                            },
+                            2400.0,
+                        );
+                        assert!(voice.note_on(note, 0.0, 1.0));
+                    }
+                    17..=19 | 21 => {} // Hold、Sustainへの遷移、Sustain、変調終了後。
                     _ => assert!(voice.note_on(note, 0.0, 1.0)),
                 }
             }
@@ -964,7 +986,7 @@ mod tests {
             cached.generate_cached_samples(rate, &gains, &[1.0; 2], &mut b, &mut caches);
             let expected: [_; 32] =
                 std::array::from_fn(|_| serial.generate_sample(rate, &gains, &[1.0; 2]));
-            if block == 10 || block == 15 {
+            if block == 10 || block >= 15 {
                 let cents = serial.state.cutoff_modulation.0;
                 assert_eq!(series.state.cutoff_modulation.0, cents);
                 assert_eq!(cached.state.cutoff_modulation.0, cents);
