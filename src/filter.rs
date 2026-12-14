@@ -262,8 +262,9 @@ impl StereoSvfStage {
                 _mm_sub_pd(residual, s2),
                 _mm_set1_pd(coefficients.inverse_denominator),
             );
-            let band = _mm_fmadd_pd(g, high, s1);
-            let low = _mm_fmadd_pd(g, band, s2);
+            // 微小な残響で更新量がFTZによりゼロになるよう、積分器への加算と乗算を分ける。
+            let band = _mm_add_pd(s1, _mm_mul_pd(g, high));
+            let low = _mm_add_pd(s2, _mm_mul_pd(g, band));
             let two = _mm_set1_pd(2.0);
             let a = _mm_sub_pd(_mm_mul_pd(two, band), s1);
             let b = _mm_sub_pd(_mm_mul_pd(two, low), s2);
@@ -633,9 +634,10 @@ mod tests {
     fn stationary_filter_tail_preserves_nonzero_output() {
         let _mode = crate::float_mode::FloatMode::flush_subnormals();
         let mut filter = Filter::new();
-        // 第2段の右だけに、更新量がFTZでゼロになる履歴を残す。
-        let tail = [0.0, f64::MIN_POSITIVE];
-        filter.state.stages[1].state.integrators[1] = tail;
+        // 第2段の左は両積分器の更新量だけがFTZでゼロになる。右は第2積分器だけに履歴を残す。
+        let tail = [2.0 * f64::MIN_POSITIVE, f64::MIN_POSITIVE];
+        let history = [[tail[0], 0.0], tail];
+        filter.state.stages[1].state.integrators = history;
         let parameters = FilterParameters {
             cutoff_hz: 440.0,
             ..TEST_PARAMETERS
@@ -643,7 +645,7 @@ mod tests {
         let mut output = [[0.0; 2]; 32];
         filter.process_tail_samples(&mut output, FilterType::LowPass2, &parameters, 48_000.0);
         assert_eq!(output, [tail; 32]);
-        assert_eq!(filter.state.stages[1].state.integrators[1], tail);
+        assert_eq!(filter.state.stages[1].state.integrators, history);
     }
 
     #[test]
