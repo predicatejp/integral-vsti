@@ -35,7 +35,10 @@ impl Table {
         let at = self.offset + index as u32 as usize * 32;
         let bytes: &[u8; 32] = COEFFICIENTS[at..at + 32].try_into().unwrap();
         let coefficient = |i| f64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        coefficient(0) + t * (coefficient(8) + t * (coefficient(16) + t * coefficient(24)))
+        coefficient(24)
+            .mul_add(t, coefficient(16))
+            .mul_add(t, coefficient(8))
+            .mul_add(t, coefficient(0))
     }
 }
 
@@ -47,7 +50,7 @@ fn read_pair_sample(
     phase: std::arch::x86_64::__m128d,
 ) -> std::arch::x86_64::__m128d {
     use std::arch::x86_64::*;
-    // SAFETY: 製品必須のAVX2を使う。位相の折返しと生成済みlengthから
+    // SAFETY: 製品必須のAVX2・FMAを使う。位相の折返しと生成済みlengthから
     // positionは有限の[0,65536]。各読出しは範囲検査済みの32byteセル内。
     unsafe {
         let position = _mm_mul_pd(phase, _mm_set_pd(b.length, a.length));
@@ -67,13 +70,9 @@ fn read_pair_sample(
         let c2 = _mm256_extractf128_pd::<1>(lo);
         let c3 = _mm256_extractf128_pd::<1>(hi);
         let t = _mm_sub_pd(position, _mm_cvtepi32_pd(indexes));
-        _mm_add_pd(
-            c0,
-            _mm_mul_pd(
-                t,
-                _mm_add_pd(c1, _mm_mul_pd(t, _mm_add_pd(c2, _mm_mul_pd(t, c3)))),
-            ),
-        )
+        let value = _mm_fmadd_pd(c3, t, c2);
+        let value = _mm_fmadd_pd(value, t, c1);
+        _mm_fmadd_pd(value, t, c0)
     }
 }
 
@@ -224,7 +223,8 @@ mod tests {
                 for factor in [0.88, 0.91, 0.95, 0.999, 1.01] {
                     let a = Selection::new(wave, factor * 0.5 / table.harmonic);
                     let b = Selection::new(wave, factor * 0.5 / (table.harmonic * 1.013));
-                    let steps = if cfg!(miri) { 4 } else { 1024 };
+                    // 四分周期の境界と、長さが2の累乗のテーブルのセル内部を両方通す。
+                    let steps = if cfg!(miri) { 4 } else { 1020 };
                     for n in 0..=steps {
                         let phases = [
                             f64::from(n) / f64::from(steps),
