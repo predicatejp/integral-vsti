@@ -250,25 +250,20 @@ impl StereoSvfStage {
         samples: [f64; 2],
         coefficients: SvfCoefficients,
     ) -> StereoSvfOutput {
-        // SAFETY: 対応先x86_64はSSE2を備える。読み書きは各2要素配列の範囲内。
+        // SAFETY: 製品必須のx86_64・FMAを使う。読み書きは各2要素配列の範囲内。
         unsafe {
             use std::arch::x86_64::*;
             let s1 = _mm_loadu_pd(self.state.integrators[0].as_ptr());
             let s2 = _mm_loadu_pd(self.state.integrators[1].as_ptr());
             let sample = _mm_loadu_pd(samples.as_ptr());
             let g = _mm_set1_pd(coefficients.g);
+            let residual = _mm_fnmadd_pd(_mm_set1_pd(coefficients.damping_plus_g), s1, sample);
             let high = _mm_mul_pd(
-                _mm_sub_pd(
-                    _mm_sub_pd(
-                        sample,
-                        _mm_mul_pd(_mm_set1_pd(coefficients.damping_plus_g), s1),
-                    ),
-                    s2,
-                ),
+                _mm_sub_pd(residual, s2),
                 _mm_set1_pd(coefficients.inverse_denominator),
             );
-            let band = _mm_add_pd(s1, _mm_mul_pd(g, high));
-            let low = _mm_add_pd(s2, _mm_mul_pd(g, band));
+            let band = _mm_fmadd_pd(g, high, s1);
+            let low = _mm_fmadd_pd(g, band, s2);
             let two = _mm_set1_pd(2.0);
             let a = _mm_sub_pd(_mm_mul_pd(two, band), s1);
             let b = _mm_sub_pd(_mm_mul_pd(two, low), s2);
