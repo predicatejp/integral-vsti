@@ -591,7 +591,7 @@ impl Voice {
         }
     }
 
-    /// 先頭で音程と変調量0を反映済み。カットオフ用AHDSRは区間末尾でまとめて進める。
+    /// 先頭で音程と変調量0を反映済み。途中の値を使わないカットオフ用AHDSRを先に進める。
     fn generate_fixed_filter_samples(
         &mut self,
         sample_rate: f64,
@@ -602,13 +602,14 @@ impl Voice {
         if output.is_empty() {
             return;
         }
+        self.state.cutoff_envelope.advance_samples(output.len());
         let filter_type = self.state.filter_type;
         let prepared = self.state.filter.prepare_fixed(
             filter_type,
             &self.fixed_filter_parameters(),
             sample_rate,
         );
-        for sample in output.iter_mut() {
+        for sample in output {
             let input =
                 self.generate_one_sample::<true, true>(sample_rate, gains, mono_gains, None);
             *sample = match &prepared {
@@ -617,7 +618,6 @@ impl Voice {
                 None => [0.0; 2],
             };
         }
-        self.state.cutoff_envelope.advance_samples(output.len());
     }
 
     /// 位相変調の一方向の依存関係に従い、発振器ごとに定常区間を生成する。
@@ -799,7 +799,8 @@ impl Voice {
         mono_gains: &[f64; 2],
         shared_cutoff: Option<&mut CutoffRatioCache>,
     ) -> [f64; 2] {
-        if sample_rate != self.state.sample_rate {
+        // 固定区間はレートの一致を確認し、カットオフ用AHDSRを進めてから呼び出す。
+        if !FIXED && sample_rate != self.state.sample_rate {
             if !(sample_rate.is_finite() & (sample_rate > 0.0)) {
                 return [0.0; 2];
             }
