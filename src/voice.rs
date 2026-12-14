@@ -591,7 +591,7 @@ impl Voice {
         }
     }
 
-    /// 先頭で音程と変調量0を反映済み。両AHDSRは進め、合成後の系列にまとめてSVFを通す。
+    /// 先頭で音程と変調量0を反映済み。両AHDSRとフィルタ履歴は毎サンプル進める。
     fn generate_fixed_filter_samples(
         &mut self,
         sample_rate: f64,
@@ -599,19 +599,24 @@ impl Voice {
         mono_gains: &[f64; 2],
         output: &mut [[f64; 2]],
     ) {
-        for sample in &mut *output {
-            *sample = self.generate_one_sample::<true, true>(sample_rate, gains, mono_gains, None);
+        if output.is_empty() {
+            return;
         }
-        self.process_fixed_filter_samples(sample_rate, output);
-    }
-
-    fn process_fixed_filter_samples(&mut self, sample_rate: f64, output: &mut [[f64; 2]]) {
-        self.state.filter.process_samples(
-            output,
-            self.state.filter_type,
+        let filter_type = self.state.filter_type;
+        let prepared = self.state.filter.prepare_fixed(
+            filter_type,
             &self.fixed_filter_parameters(),
             sample_rate,
         );
+        for sample in output {
+            let input =
+                self.generate_one_sample::<true, true>(sample_rate, gains, mono_gains, None);
+            *sample = match &prepared {
+                Some(filter) => self.state.filter.process_prepared_sample(input, filter),
+                None if matches!(filter_type, FilterType::None) => input,
+                None => [0.0; 2],
+            };
+        }
     }
 
     /// 位相変調の一方向の依存関係に従い、発振器ごとに定常区間を生成する。
@@ -685,14 +690,9 @@ impl Voice {
                     input.active = false;
                 }
             }
-            if matches!(self.state.filter_type, FilterType::None)
-                || self.state.velocity_cutoff_amount == 0.0
-            {
+            if matches!(self.state.filter_type, FilterType::None) {
                 for (sample, amplitude) in rest.iter_mut().zip(amplitudes) {
                     *sample = sample.map(|value| value * amplitude);
-                }
-                if !matches!(self.state.filter_type, FilterType::None) {
-                    self.process_fixed_filter_samples(sample_rate, rest);
                 }
                 continue;
             }
