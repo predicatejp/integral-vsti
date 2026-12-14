@@ -735,18 +735,23 @@ impl Voice {
         values: &mut [f64; 7],
         sample: &mut [f64; 2],
     ) -> f64 {
-        let depth = if I == 0 {
+        let depth = if PREPARED || I == 0 {
             0.0
         } else {
             self.state.phase_depths[I - 1]
         };
         let input = &mut self.state.oscillator_inputs[I];
-        input.active = true;
-        input.phase_modulation = modulation;
-        debug_assert!(input.phase_modulated || input.phase_modulation == 0.0);
-        // SAFETY: 定常入力は親とVoiceで検証済み。設定・ノート変更で準備を失効させる。
-        if !PREPARED && self.state.oscillators_prepared & (1 << I) == 0 {
-            unsafe { self.state.oscillators[I].prepare_sample(input, sample_rate) };
+        if PREPARED {
+            // 位相変調ありの系列は別経路。発音中は先頭サンプルの入力がそのまま続く。
+            debug_assert!(input.active && !input.phase_modulated && input.phase_modulation == 0.0);
+        } else {
+            input.active = true;
+            input.phase_modulation = modulation;
+            debug_assert!(input.phase_modulated || input.phase_modulation == 0.0);
+            if self.state.oscillators_prepared & (1 << I) == 0 {
+                // SAFETY: 定常入力は親とVoiceで検証済み。設定・ノート変更で準備を失効させる。
+                unsafe { self.state.oscillators[I].prepare_sample(input, sample_rate) };
+            }
         }
         if self.state.oscillator_gains[I] == 0.0 && depth == 0.0 {
             // SAFETY: 同じ定常入力を上記か前サンプルで反映済み。
@@ -891,7 +896,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn series_preserves_filter_tail_silence_and_retrigger() {
+    fn series_preserves_filter_tail_silence_retrigger_and_modulation() {
         let shape = EnvelopeParameters {
             attack_ms: 0.0,
             release_ms: 0.0,
@@ -906,6 +911,7 @@ mod tests {
         let rate = 48_000.0;
         let mut serial = Voice::new();
         serial.set_parameters(Waveform::Sine, shape, 1, 0.0, PhaseMode::Keep);
+        serial.set_oscillator(2, Waveform::Noise, 1.0, 0.0);
         // 音量停止の1サンプル後にカットオフのreleaseが終わる。
         serial.set_cutoff_envelope(
             EnvelopeParameters {
@@ -917,7 +923,7 @@ mod tests {
         serial.set_filter(FilterType::LowPass2, 1200.0, 2.0);
         let mut series = serial.clone();
         let mut cached = serial.clone();
-        for block in 0..11 {
+        for block in 0..14 {
             for voice in [&mut serial, &mut series, &mut cached] {
                 match block {
                     1 | 8 => voice.note_off(note),
@@ -928,6 +934,9 @@ mod tests {
                     7 => voice.set_filter(FilterType::BandPass2, 2400.0, 1.0),
                     // 固定区間も進んでいたカットオフAHDSRを再び反映する。
                     10 => voice.set_cutoff_amount(1200.0),
+                    // 無変調・消音中に進んだOsc2の位相とOsc3の乱数を変調音で照合する。
+                    11 | 13 => voice.set_phase_modulation([0.35, 0.25]),
+                    12 => voice.set_phase_modulation([0.0; 2]),
                     _ => assert!(voice.note_on(note, 0.0, 1.0)),
                 }
             }
