@@ -152,7 +152,7 @@ impl Svf {
         parameters: &FilterParameters,
         sample_rate: f64,
     ) -> SvfOutput {
-        if !valid_input(sample, parameters, sample_rate) {
+        if !(sample.is_finite() & valid_settings(parameters, sample_rate)) {
             return SvfOutput::default();
         }
         // 厳密に無入力・無履歴のときだけ省略する。微小な通常数の残響は打ち切らない。
@@ -295,11 +295,8 @@ impl StereoSvfStage {
     }
 }
 
-fn valid_input(sample: f64, parameters: &FilterParameters, sample_rate: f64) -> bool {
-    sample.is_finite()
-        & parameters.is_valid()
-        & sample_rate.is_finite()
-        & (sample_rate >= MIN_SAMPLE_RATE)
+fn valid_settings(parameters: &FilterParameters, sample_rate: f64) -> bool {
+    parameters.is_valid() & sample_rate.is_finite() & (sample_rate >= MIN_SAMPLE_RATE)
 }
 
 /// SVFの外側で出力を選択し、必要な段数だけ直列接続するコンポーネント。
@@ -365,6 +362,69 @@ impl Filter {
         }
     }
 
+    fn bypass(&mut self) {
+        // 履歴を進める前には必ず共用cacheで係数を準備する。
+        // 初回バイパスで両方を消去すれば、以降のゼロ書込みは不要。
+        if self.state.cache.state.coefficients.is_some() {
+            self.reset();
+            self.state.cache.state.coefficients = None;
+        }
+    }
+
+    /// 周波数・Q・レートが一定の区間は、係数と出力・段数を一度だけ選ぶ。
+    pub(super) fn process_samples(
+        &mut self,
+        samples: &mut [[f64; 2]],
+        filter_type: FilterType,
+        parameters: &FilterParameters,
+        sample_rate: f64,
+    ) {
+        if samples.is_empty() {
+            return;
+        }
+        if matches!(filter_type, FilterType::None) {
+            self.bypass();
+            return;
+        }
+        if !valid_settings(parameters, sample_rate) {
+            samples.fill([0.0; 2]);
+            return;
+        }
+        // 直前が無音かつ履歴ゼロなら、そのサンプルでは係数を準備していない。
+        let coefficients = self
+            .state
+            .cache
+            .prepare_coefficients(parameters, sample_rate);
+        match filter_type {
+            FilterType::LowPass1 => self.process_selected_samples::<0, 1>(samples, coefficients),
+            FilterType::LowPass2 => self.process_selected_samples::<0, 2>(samples, coefficients),
+            FilterType::HighPass1 => self.process_selected_samples::<1, 1>(samples, coefficients),
+            FilterType::HighPass2 => self.process_selected_samples::<1, 2>(samples, coefficients),
+            FilterType::BandPass1 => self.process_selected_samples::<2, 1>(samples, coefficients),
+            FilterType::BandPass2 => self.process_selected_samples::<2, 2>(samples, coefficients),
+            FilterType::None => unreachable!(),
+        }
+    }
+
+    fn process_selected_samples<const OUTPUT: usize, const COUNT: usize>(
+        &mut self,
+        samples: &mut [[f64; 2]],
+        coefficients: SvfCoefficients,
+    ) {
+        let mut processed = false;
+        for sample in samples {
+            if sample[0].is_finite() & sample[1].is_finite() {
+                *sample = self.process_selected_sample::<OUTPUT>(*sample, coefficients, COUNT);
+                processed = true;
+            } else {
+                *sample = [0.0; 2];
+            }
+        }
+        if COUNT == 1 && processed {
+            self.state.stages[1].state.integrators = [[0.0; 2]; 2];
+        }
+    }
+
     #[inline(always)]
     pub fn process_sample(
         &mut self,
@@ -374,15 +434,13 @@ impl Filter {
         sample_rate: f64,
     ) -> [f64; 2] {
         if matches!(filter_type, FilterType::None) {
-            // 履歴を進める前には必ず共用cacheで係数を準備する。
-            // 初回バイパスで両方を消去すれば、以降のゼロ書込みは不要。
-            if self.state.cache.state.coefficients.is_some() {
-                self.reset();
-                self.state.cache.state.coefficients = None;
-            }
+            self.bypass();
             return samples;
         }
-        if !(valid_input(samples[0], parameters, sample_rate) & samples[1].is_finite()) {
+        if !(valid_settings(parameters, sample_rate)
+            & samples[0].is_finite()
+            & samples[1].is_finite())
+        {
             return [0.0; 2];
         }
         let kind = filter_type as usize - 1;
@@ -448,6 +506,28 @@ mod tests {
         FilterType::BandPass1,
         FilterType::BandPass2,
     ];
+
+    #[test]
+    fn fixed_series_preserves_response_and_history_across_changes() {
+        let mut series = Filter::new();
+        let mut reference = Filter::new();
+        for kind in TYPES {
+            let mut samples = [[0.0; 2]; 17];
+            samples[1] = [0.25, -0.5];
+            samples[5] = [f64::NAN, 1.0];
+            let expected =
+                samples.map(|s| reference.process_sample(s, kind, &TEST_PARAMETERS, 48_000.0));
+            series.process_samples(&mut samples, kind, &TEST_PARAMETERS, 48_000.0);
+            assert_eq!(samples[5], [0.0; 2]);
+            let mut signal = 0.0;
+            let mut error = 0.0;
+            for (value, target) in samples.iter().flatten().zip(expected.iter().flatten()) {
+                signal += target * target;
+                error += (value - target).powi(2);
+            }
+            assert!(signal > 0.0 && error <= signal * 1e-8, "{kind:?}");
+        }
+    }
 
     #[test]
     fn stereo_channels_share_coefficients_but_not_history() {

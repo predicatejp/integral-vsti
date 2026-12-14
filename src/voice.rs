@@ -447,7 +447,7 @@ impl Voice {
         gains: &PanningGains,
         mono_gains: &[f64; 2],
     ) -> [f64; 2] {
-        self.generate_one_sample::<false>(sample_rate, gains, mono_gains, None)
+        self.generate_one_sample::<false, false>(sample_rate, gains, mono_gains, None)
     }
 
     /// 親の単サンプル合成で、同じカットオフ変調量の倍率だけを他Voiceと共用する。
@@ -460,7 +460,7 @@ impl Voice {
         mono_gains: &[f64; 2],
         cache: &mut CutoffRatioCache,
     ) -> [f64; 2] {
-        self.generate_one_sample::<false>(sample_rate, gains, mono_gains, Some(cache))
+        self.generate_one_sample::<false, false>(sample_rate, gains, mono_gains, Some(cache))
     }
 
     /// 先頭サンプルで停止が反映され、入力もフィルタ係数も変わらない区間。
@@ -482,13 +482,17 @@ impl Voice {
         self.state.filter.process_tail_samples(
             output,
             self.state.filter_type,
-            &FilterParameters {
-                cutoff_hz: (self.state.oscillator_inputs[0].frequency_hz * self.state.cutoff_ratio)
-                    .min(f64::MAX),
-                resonance_q: self.state.resonance_q,
-            },
+            &self.fixed_filter_parameters(),
             sample_rate,
         );
+    }
+
+    fn fixed_filter_parameters(&self) -> FilterParameters {
+        FilterParameters {
+            cutoff_hz: (self.state.oscillator_inputs[0].frequency_hz * self.state.cutoff_ratio)
+                .min(f64::MAX),
+            resonance_q: self.state.resonance_q,
+        }
     }
 
     /// 定常入力が同じ区間の先頭で必要な準備を済ませ、残りのサンプルを生成する。
@@ -525,8 +529,13 @@ impl Voice {
                 );
                 return;
             }
+            if self.state.velocity_cutoff_amount == 0.0 && sample_rate == self.state.sample_rate {
+                self.generate_fixed_filter_samples(sample_rate, gains, mono_gains, rest);
+                return;
+            }
             for value in rest {
-                *value = self.generate_one_sample::<true>(sample_rate, gains, mono_gains, None);
+                *value =
+                    self.generate_one_sample::<true, false>(sample_rate, gains, mono_gains, None);
             }
         }
     }
@@ -567,11 +576,42 @@ impl Voice {
                 );
                 return;
             }
+            if self.state.velocity_cutoff_amount == 0.0 && sample_rate == self.state.sample_rate {
+                self.generate_fixed_filter_samples(sample_rate, gains, mono_gains, rest);
+                return;
+            }
             for (value, cache) in rest.iter_mut().zip(rest_caches) {
-                *value =
-                    self.generate_one_sample::<true>(sample_rate, gains, mono_gains, Some(cache));
+                *value = self.generate_one_sample::<true, false>(
+                    sample_rate,
+                    gains,
+                    mono_gains,
+                    Some(cache),
+                );
             }
         }
+    }
+
+    /// 先頭で音程と変調量0を反映済み。両AHDSRは進め、合成後の系列にまとめてSVFを通す。
+    fn generate_fixed_filter_samples(
+        &mut self,
+        sample_rate: f64,
+        gains: &PanningGains,
+        mono_gains: &[f64; 2],
+        output: &mut [[f64; 2]],
+    ) {
+        for sample in &mut *output {
+            *sample = self.generate_one_sample::<true, true>(sample_rate, gains, mono_gains, None);
+        }
+        self.process_fixed_filter_samples(sample_rate, output);
+    }
+
+    fn process_fixed_filter_samples(&mut self, sample_rate: f64, output: &mut [[f64; 2]]) {
+        self.state.filter.process_samples(
+            output,
+            self.state.filter_type,
+            &self.fixed_filter_parameters(),
+            sample_rate,
+        );
     }
 
     /// 位相変調の一方向の依存関係に従い、発振器ごとに定常区間を生成する。
@@ -645,9 +685,14 @@ impl Voice {
                     input.active = false;
                 }
             }
-            if matches!(self.state.filter_type, FilterType::None) {
+            if matches!(self.state.filter_type, FilterType::None)
+                || self.state.velocity_cutoff_amount == 0.0
+            {
                 for (sample, amplitude) in rest.iter_mut().zip(amplitudes) {
                     *sample = sample.map(|value| value * amplitude);
+                }
+                if !matches!(self.state.filter_type, FilterType::None) {
+                    self.process_fixed_filter_samples(sample_rate, rest);
                 }
                 continue;
             }
@@ -738,7 +783,7 @@ impl Voice {
     // Windowsの共有入口追加で本体がoutlineされるのを防ぐ。Linuxの既存属性は維持する。
     #[cfg_attr(windows, inline(always))]
     #[cfg_attr(not(windows), inline)]
-    fn generate_one_sample<const PREPARED: bool>(
+    fn generate_one_sample<const PREPARED: bool, const DEFER_FILTER: bool>(
         &mut self,
         sample_rate: f64,
         gains: &PanningGains,
@@ -769,7 +814,8 @@ impl Voice {
         let level = self.state.cutoff_envelope.generate_sample();
         let cents = level * self.state.velocity_cutoff_amount;
         // バイパス中もEnvelopeは進め、有効化したサンプルで現在値の倍率を求める。
-        if !matches!(self.state.filter_type, FilterType::None)
+        if !DEFER_FILTER
+            && !matches!(self.state.filter_type, FilterType::None)
             && cents != self.state.cutoff_modulation.0
         {
             let ratio = match shared_cutoff {
@@ -815,18 +861,22 @@ impl Voice {
             }
         }
         let sample = sample.map(|value| value * amplitude);
-        let output = self.state.filter.process_sample(
-            sample,
-            self.state.filter_type,
-            &FilterParameters {
-                cutoff_hz: (self.state.oscillator_inputs[0].frequency_hz
-                    * self.state.cutoff_ratio
-                    * self.state.cutoff_modulation.1)
-                    .min(f64::MAX),
-                resonance_q: self.state.resonance_q,
-            },
-            sample_rate,
-        );
+        let output = if DEFER_FILTER {
+            sample
+        } else {
+            self.state.filter.process_sample(
+                sample,
+                self.state.filter_type,
+                &FilterParameters {
+                    cutoff_hz: (self.state.oscillator_inputs[0].frequency_hz
+                        * self.state.cutoff_ratio
+                        * self.state.cutoff_modulation.1)
+                        .min(f64::MAX),
+                    resonance_q: self.state.resonance_q,
+                },
+                sample_rate,
+            )
+        };
         self.state.envelope.update_sample();
         self.state.cutoff_envelope.update_sample();
         if !PREPARED && active {
@@ -867,12 +917,17 @@ mod tests {
         serial.set_filter(FilterType::LowPass2, 1200.0, 2.0);
         let mut series = serial.clone();
         let mut cached = serial.clone();
-        for block in 0..5 {
+        for block in 0..11 {
             for voice in [&mut serial, &mut series, &mut cached] {
                 match block {
-                    1 => voice.note_off(note),
+                    1 | 8 => voice.note_off(note),
                     2 => {} // 残響だけが続く。
                     3 => voice.stop(),
+                    5 => voice.set_cutoff_amount(0.0),
+                    6 => voice.set_filter(FilterType::HighPass1, 1200.0, 2.0),
+                    7 => voice.set_filter(FilterType::BandPass2, 2400.0, 1.0),
+                    // 固定区間も進んでいたカットオフAHDSRを再び反映する。
+                    10 => voice.set_cutoff_amount(1200.0),
                     _ => assert!(voice.note_on(note, 0.0, 1.0)),
                 }
             }
@@ -896,7 +951,7 @@ mod tests {
                     energy += reference[1].powi(2);
                     error += (sample[1] - reference[1]).powi(2);
                 }
-                assert!(energy > 0.0 && error <= energy * 1e-8);
+                assert!(energy > 0.0 && error <= energy * 1e-8, "block={block}");
             }
         }
     }
