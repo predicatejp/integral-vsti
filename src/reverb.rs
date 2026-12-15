@@ -138,11 +138,11 @@ impl Reverb {
     }
 
     fn update_decay(&mut self) {
+        // T60で振幅が10⁻³になるよう、1サンプル当たりの対数利得を全遅延線で共有する。
+        let log2_gain_per_sample = -3.0 * std::f64::consts::LOG2_10
+            / (self.state.sample_rate * self.state.parameters.decay_seconds);
         for (gain, length) in self.state.gains.iter_mut().zip(self.state.lengths) {
-            *gain = 10_f64.powf(
-                -3. * length as f64
-                    / (self.state.sample_rate * self.state.parameters.decay_seconds),
-            );
+            *gain = (log2_gain_per_sample * length as f64).exp2();
         }
     }
 
