@@ -180,7 +180,7 @@ impl Synthesizer {
             self.state.effects.set_parameters(values, &changes);
         }
         // Voiceへ渡す入力が同じなら、合成後の処理だけを更新して終える。
-        if !parameters::affects_voices(changes.words()) {
+        if !changes.affects_voices() {
             self.save_parameters(values, &changes);
             return true;
         }
@@ -417,15 +417,18 @@ impl Synthesizer {
 
     /// パラメーターとノートが一定の区間を、Voiceごとのサンプル系列で加算する。
     pub fn generate_samples(&mut self, output: &mut [[f64; 2]]) {
-        self.mix_samples(output);
-        self.finish_samples(output);
-    }
-
-    /// Voiceの入力が一定の区間を合成し、全体エフェクトに入る前の音声を返す。
-    pub fn mix_samples(&mut self, output: &mut [[f64; 2]]) {
         if output.is_empty() {
             return;
         }
+        self.mix_samples(output);
+        self.state.effects.process_samples(output);
+        self.finish_samples(output);
+    }
+
+    /// Voiceの入力が一定の空でない区間を、全体エフェクトの直前まで合成する。
+    #[inline(always)] // 通常の一括生成でVoiceとエフェクトの間に呼び出しを増やさない。
+    pub fn mix_samples(&mut self, output: &mut [[f64; 2]]) {
+        debug_assert!(!output.is_empty());
         if self.state.unused_pending {
             self.update_unused_sample();
         }
@@ -517,10 +520,9 @@ impl Synthesizer {
             .map(|value| value * self.state.master_gain)
     }
 
-    /// 設定が一定の区間に全体エフェクト・EQ・Limiter・Masterを順に適用する。
+    /// EQ・Limiter・Masterを系列で適用する。
     #[inline(never)]
     fn finish_samples(&mut self, samples: &mut [[f64; 2]]) {
-        self.state.effects.process_samples(samples);
         if self.state.eq.enabled() {
             for sample in &mut *samples {
                 *sample = self.state.eq.process_sample(*sample);

@@ -1177,7 +1177,7 @@ fn generate_output_samples(
             }
         } else {
             let values = values.get_or_insert_with(|| synth.parameters());
-            if end - range.start == 1 || parameters::affects_voices(block.mask) {
+            if end - range.start == 1 || parameters::automation_affects_voices(block.mask) {
                 for offset in range.start..end {
                     apply_parameters(plugin, synth, block, offset, values);
                     nonzero |= write(offset as usize, synth.generate_sample());
@@ -1186,10 +1186,10 @@ fn generate_output_samples(
                 // 次のノートを越えずにVoiceだけを先に合成し、後段の設定は各時刻に適用する。
                 for start in (range.start..end).step_by(samples.len()) {
                     let count = (end - start).min(samples.len() as i32) as usize;
-                    synth.mix_samples(&mut samples[..count]);
-                    for (offset, &sum) in (start..end).zip(&samples[..count]) {
-                        apply_parameters(plugin, synth, block, offset, values);
-                        nonzero |= write(offset as usize, synth.finish_sample(sum));
+                    let chunk = &mut samples[..count];
+                    generate_post_mix_samples(plugin, synth, block, values, start, chunk);
+                    for (offset, &sample) in chunk.iter().enumerate() {
+                        nonzero |= write(start as usize + offset, sample);
                     }
                 }
             }
@@ -1205,6 +1205,23 @@ fn generate_output_samples(
         }
     }
     nonzero
+}
+
+/// 出力精度やバッファの有無によらず、Voiceの一括生成を共通の処理にまとめる。
+#[inline(never)]
+fn generate_post_mix_samples(
+    plugin: &Plugin,
+    synth: &mut Synthesizer,
+    block: &mut BlockAutomation<'_>,
+    values: &mut [f64; parameters::COUNT],
+    start: i32,
+    samples: &mut [[f64; 2]],
+) {
+    synth.mix_samples(samples);
+    for (offset, sample) in samples.iter_mut().enumerate() {
+        apply_parameters(plugin, synth, block, start + offset as i32, values);
+        *sample = synth.finish_sample(*sample);
+    }
 }
 
 fn apply_parameters(
