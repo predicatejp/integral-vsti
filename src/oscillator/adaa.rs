@@ -40,7 +40,7 @@ impl Bank {
         let idx = if w == super::Waveform::Sine {
             0
         } else {
-            ts.partition_point(|t| t.h * inc < 0.5).saturating_sub(1)
+            super::wavetable::band_index(inc, |i| ts[i].h)
         };
         let mix = if w == super::Waveform::Sine {
             0.
@@ -190,6 +190,32 @@ mod tests {
     use super::*;
     use crate::oscillator::Waveform;
     use std::f64::consts::TAU;
+
+    #[test]
+    fn band_lookup_matches_binary_search_at_nyquist_boundaries() {
+        for (wave, tables) in [
+            (Waveform::Triangle, &tables::TRIANGLE),
+            (Waveform::Square, &tables::SQUARE),
+            (Waveform::Sawtooth, &tables::SAW),
+        ] {
+            let check = |inc| {
+                let index = tables
+                    .partition_point(|t| t.h * inc < 0.5)
+                    .saturating_sub(1);
+                let bank = Bank::new(wave, inc);
+                assert!(std::ptr::eq(bank.hi, &tables[index]), "{wave:?} {inc:?}");
+                assert!(std::ptr::eq(bank.lo, &tables[index.saturating_sub(1)]));
+            };
+            check(0.0);
+            check(1.0);
+            for table in tables {
+                let boundary = 0.5 / table.h;
+                check(boundary.next_down());
+                check(boundary);
+                check(boundary.next_up());
+            }
+        }
+    }
 
     #[test]
     fn all_primitive_tables_include_the_endpoint_cell() {
