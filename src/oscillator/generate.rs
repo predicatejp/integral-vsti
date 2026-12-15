@@ -1,11 +1,11 @@
 // Copyright (C) 2026 Yusuke Oda
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! 初回の発振器作成時に全帯域の通常波形と位相変調用の原始関数を生成する。
+//! 初回の音源作成時に波形と位相変調用の原始関数を固定長の共有領域へ生成する。
 
 use super::Waveform;
 use std::f64::consts::{FRAC_PI_2, TAU};
-use std::sync::LazyLock;
+use std::sync::Once;
 
 #[path = "spectrum.rs"]
 mod spectrum;
@@ -13,7 +13,7 @@ mod spectrum;
 pub(super) const BANDS: usize = 27;
 
 // floor(2^(k/2)), k=0..28 の重複する 1, 2 を除く。
-const fn harmonic(i: usize) -> usize {
+pub(super) const fn harmonic(i: usize) -> usize {
     if i == 0 {
         1
     } else {
@@ -21,104 +21,81 @@ const fn harmonic(i: usize) -> usize {
     }
 }
 
-const fn length(h: usize) -> usize {
+pub(super) const fn length(h: usize) -> usize {
     if h <= 512 { 4096 } else { 8 * h }
 }
 
-const fn primitive_cells(n: usize) -> usize {
+pub(super) const fn primitive_cells(n: usize) -> usize {
     if n == 4096 { n + 1 } else { n / 2 + 1 }
 }
 
-// 端点セルも含める。鋸波は半周期、矩形波と三角波は各1/4周期を保存する。
-const CELLS: (usize, usize) = {
-    let mut raw = 0;
-    let mut pm = primitive_cells(4096); // 正弦波
-    let mut i = 0;
-    while i < BANDS {
-        let n = length(harmonic(i));
-        raw += n + 3;
-        pm += 3 * primitive_cells(n);
-        i += 1;
-    }
-    (raw, pm)
-};
+// 読出し側が定める最後の帯域の終端までを確保する。
+const RAW_BYTES: usize = super::wavetable::BYTES;
+const PM_CELLS: usize = super::adaa::CELLS;
 
-#[derive(Clone, Copy)]
-#[repr(align(32))]
-pub(super) struct Cell(pub [f64; 4]);
-
-// 帯域を選択する際に、各帯域の係数の参照と周期長を1キャッシュラインで読む。
-#[repr(align(64))]
-pub(super) struct Table {
-    pub length: f64,
-    pub harmonic: f64,
-    pub scale: f64,
-    pub samples: &'static [Cell],
-    pub primitive: &'static [[f64; 6]],
-}
-
-pub(crate) struct Tables {
+// 先頭の通常波形を32バイト境界に置き、各セルがキャッシュラインをまたがないようにする。
+#[repr(C, align(32))]
+pub(super) struct Data {
+    pub samples: [u8; RAW_BYTES],
     pub sine: [f64; 1025],
     pub detune: [f64; 201],
-    sine_pm: [Table; 1],
-    saw: [Table; BANDS],
-    square: [Table; BANDS],
-    triangle: [Table; BANDS],
+    pub primitive: [[f64; 6]; PM_CELLS],
 }
+
+// ゼロ初期化領域を使い、スタックへのコピーを避ける。モジュールの解放時に破棄される。
+static mut DATA: Data = Data {
+    sine: [0.; 1025],
+    detune: [0.; 201],
+    samples: [0; RAW_BYTES],
+    primitive: [[0.; 6]; PM_CELLS],
+};
+
+/// 生成完了後にだけ取得できる。サイズはゼロで、表の参照に同期処理を必要としない。
+#[derive(Clone, Copy)]
+pub(crate) struct Tables(());
 
 impl Tables {
-    pub(super) fn bands(&self, wave: Waveform) -> &[Table] {
-        match wave {
-            Waveform::Sine => &self.sine_pm,
-            Waveform::Sawtooth => &self.saw,
-            Waveform::Square => &self.square,
-            Waveform::Triangle => &self.triangle,
-            Waveform::Noise => unreachable!("Noiseは波形テーブルを使用しない"),
-        }
+    pub fn shared() -> Self {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let data = &raw mut DATA;
+            // SAFETY: DATA を書き換えるのはこの一度だけ。完了までは Tables を取得できない。
+            unsafe { (*data).generate() };
+        });
+        Self(())
+    }
+
+    #[inline]
+    pub(super) fn data(self) -> &'static Data {
+        let data = &raw const DATA;
+        // SAFETY: Tables の構築には上の Once の完了が必要で、以降 DATA は読み取り専用。
+        unsafe { &*data }
     }
 }
 
-pub(super) static TABLES: LazyLock<Tables> = LazyLock::new(|| {
-    // ゼロ初期化領域を使い、巨大な配列のスタックへのコピーを避ける。
-    // ヒープに常駐させず、共有ライブラリのアンロードと同時に解放する。
-    static mut RAW: [Cell; CELLS.0] = [Cell([0.; 4]); CELLS.0];
-    static mut PM: [[f64; 6]; CELLS.1] = [[0.; 6]; CELLS.1];
-    let (raw, pm) = (&raw mut RAW, &raw mut PM);
-    // SAFETY: 両配列を参照するのはこのLazyLockの一度限りの初期化中だけ。
-    // split_off_mutで互いに素な領域へ分割し、公開後は不変参照だけを保持する。
-    let (mut raw, mut pm): (&mut [_], &mut [_]) = unsafe { (&mut *raw, &mut *pm) };
-
-    let mut make = |wave, h| {
-        let n = length(h);
-        let keep = match wave {
-            Waveform::Sine => 0,
-            Waveform::Sawtooth => n / 2 + 1,
-            _ => n / 4 + 1,
-        };
-        let samples = raw.split_off_mut(..keep).unwrap();
-        let primitive = pm.split_off_mut(..primitive_cells(n)).unwrap();
-        let cubic = coefficients(wave, h, n);
-        for (cell, &c) in samples.iter_mut().zip(&cubic) {
-            cell.0 = c;
+impl Data {
+    fn generate(&mut self) {
+        self.sine = std::array::from_fn(|i| (FRAC_PI_2 * i as f64 / 1024.).sin());
+        self.detune = std::array::from_fn(|i| 2.0_f64.powf((i as f64 - 100.) / 1200.));
+        integrate(
+            &coefficients(Waveform::Sine, 1, 4096),
+            &mut self.primitive[..primitive_cells(4096)],
+        );
+        for wave in [Waveform::Sawtooth, Waveform::Square, Waveform::Triangle] {
+            for i in 0..BANDS {
+                let h = harmonic(i);
+                let n = length(h);
+                let cubic = coefficients(wave, h, n);
+                let samples = super::wavetable::range(wave, i);
+                let (cells, _) = self.samples[samples].as_chunks_mut::<32>();
+                for (cell, &c) in cells.iter_mut().zip(&cubic) {
+                    cell.copy_from_slice(c.map(f64::to_le_bytes).as_flattened());
+                }
+                integrate(&cubic, &mut self.primitive[super::adaa::range(wave, i)]);
+            }
         }
-        integrate(&cubic, primitive);
-        Table {
-            length: n as f64,
-            harmonic: h as f64,
-            scale: (2 * n * n) as f64,
-            samples,
-            primitive,
-        }
-    };
-    Tables {
-        sine: std::array::from_fn(|i| (FRAC_PI_2 * i as f64 / 1024.).sin()),
-        detune: std::array::from_fn(|i| 2.0_f64.powf((i as f64 - 100.) / 1200.)),
-        sine_pm: [make(Waveform::Sine, 1)],
-        saw: std::array::from_fn(|i| make(Waveform::Sawtooth, harmonic(i))),
-        square: std::array::from_fn(|i| make(Waveform::Square, harmonic(i))),
-        triangle: std::array::from_fn(|i| make(Waveform::Triangle, harmonic(i))),
     }
-});
+}
 
 // 通常波形とADAAで同じ4点Lagrange補間を使う。正弦波以外は従来の丸めを維持する。
 fn coefficients(wave: Waveform, h: usize, n: usize) -> Vec<[f64; 4]> {

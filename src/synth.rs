@@ -13,6 +13,7 @@ use crate::voice::{Note, Voice};
 
 #[cfg_attr(test, derive(Clone))]
 pub struct SynthesizerState {
+    tables: Tables,
     /// 最大32枠を初期化時に確保し、音声処理中は確保・解放しない。
     voices: [Voice; 32],
     /// 次の有効なNote Onを割り当てるオシレータID。初期値0、使用枠数で循環する。
@@ -48,14 +49,13 @@ pub struct SynthesizerState {
 pub struct Synthesizer {
     /// このコンポーネントの内部状態。
     state: Box<SynthesizerState>,
-    tables: &'static Tables,
 }
 
 impl Synthesizer {
     pub fn new() -> Self {
         Self {
-            tables: Tables::shared(),
             state: Box::new(SynthesizerState {
+                tables: Tables::shared(),
                 voices: std::array::from_fn(|_| Voice::new()),
                 next_oscillator_id: 0,
                 polyphony: 1,
@@ -287,9 +287,11 @@ impl Synthesizer {
             }
         }
         if changes.contains(21) {
-            self.state.mono_gains =
-                self.tables
-                    .panning_gains(1, 0.0, parameters::to_plain(21, values[21]) / 100.0)[0];
+            self.state.mono_gains = self.state.tables.panning_gains(
+                1,
+                0.0,
+                parameters::to_plain(21, values[21]) / 100.0,
+            )[0];
         }
         for (osc, volume) in parameters::OSCILLATOR_VOLUMES.into_iter().enumerate() {
             let wave = [0, 23, 26][osc];
@@ -328,7 +330,7 @@ impl Synthesizer {
                 parameters::to_plain(6, previous[6]) as usize
             };
             if count != old_count || changes.contains(21) || (count > 1 && changes.contains(20)) {
-                self.state.panning_gains = self.tables.panning_gains(
+                self.state.panning_gains = self.state.tables.panning_gains(
                     count,
                     parameters::to_plain(20, values[20]) / 100.0,
                     parameters::to_plain(21, values[21]) / 100.0,
