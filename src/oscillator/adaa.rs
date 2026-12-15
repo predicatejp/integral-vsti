@@ -13,7 +13,7 @@ struct Table {
     n: f64,
     /// Highest retained harmonic.
     h: f64,
-    /// Second-primitive coefficient offset (cells).
+    /// Second-primitive coefficient offset (f64 elements).
     offset: usize,
     /// Twice the squared cell count, used by the second derivative.
     scale: f64,
@@ -46,7 +46,7 @@ static SINE: [Table; 1] = [bands(0)[0]];
 static TRIANGLE: [Table; BANDS] = bands(SINE[0].end());
 static SQUARE: [Table; BANDS] = bands(TRIANGLE[BANDS - 1].end());
 static SAW: [Table; BANDS] = bands(SQUARE[BANDS - 1].end());
-pub(super) const CELLS: usize = SAW[BANDS - 1].end();
+pub(super) const CELLS: usize = SAW[BANDS - 1].end() / 6;
 
 fn tables(w: Waveform) -> &'static [Table] {
     match w {
@@ -59,7 +59,7 @@ fn tables(w: Waveform) -> &'static [Table] {
 
 pub(super) fn range(wave: Waveform, i: usize) -> std::ops::Range<usize> {
     let table = &tables(wave)[i];
-    table.offset..table.end()
+    table.offset / 6..table.end() / 6
 }
 
 #[derive(Clone, Copy)]
@@ -101,21 +101,21 @@ impl Bank {
     }
     #[cfg(test)]
     pub fn read_sample(self, q: f64) -> f64 {
-        self.blend(|t| {
+        self.blend(|t, ready| {
             if t.n == 4096. {
-                t.raw::<false>(self.ready, q)
+                t.raw::<false>(ready, q)
             } else {
-                t.raw::<true>(self.ready, q)
+                t.raw::<true>(ready, q)
             }
         })
     }
-    fn blend(self, f: impl Fn(&Table) -> f64) -> f64 {
-        let v = f(self.hi);
+    fn blend(self, f: impl Fn(&Table, Tables) -> f64) -> f64 {
+        let v = f(self.hi, self.ready);
         self.gain
             * if self.mix == 0. {
                 v
             } else {
-                v + (f(self.lo) - v) * self.mix
+                v + (f(self.lo, self.ready) - v) * self.mix
             }
     }
     pub fn generate_sample(self, a: f64, b: f64, c: f64) -> f64 {
@@ -129,18 +129,18 @@ impl Bank {
         if x > y {
             std::mem::swap(&mut x, &mut y)
         }
-        self.blend(|t| {
+        self.blend(|t, ready| {
             if t.n == 4096. {
-                t.second::<false>(self.ready, x, y, z)
+                t.second::<false>(ready, x, y, z)
             } else {
-                t.second::<true>(self.ready, x, y, z)
+                t.second::<true>(ready, x, y, z)
             }
         })
     }
 }
 impl Table {
     const fn end(self) -> usize {
-        self.offset + primitive_cells(self.n as usize)
+        self.offset + 6 * primitive_cells(self.n as usize)
     }
 
     #[inline]
@@ -162,7 +162,10 @@ impl Table {
     }
     #[inline]
     fn coefficients(self, ready: Tables, i: usize) -> [f64; 6] {
-        ready.data().primitive[self.offset + i]
+        let at = self.offset + 6 * i;
+        ready.data().primitive.as_flattened()[at..at + 6]
+            .try_into()
+            .unwrap()
     }
     fn p1<const FOLDED: bool>(self, ready: Tables, q: f64) -> f64 {
         let (i, t, _) = self.loc::<FOLDED>(q);
@@ -269,7 +272,10 @@ mod tests {
             } else {
                 table.n * 0.5
             } as usize;
-            assert!(table.offset + cells < Tables::shared().data().primitive.len());
+            assert!(
+                (table.offset + (cells + 1) * 6)
+                    <= Tables::shared().data().primitive.as_flattened().len()
+            );
             for i in [0, cells / 2, cells] {
                 assert!(
                     table
