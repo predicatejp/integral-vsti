@@ -649,16 +649,12 @@ impl Voice {
         // この区間で発音する発振器は、呼出し元の通常生成で準備済み。
         for rest in output.chunks_mut(32) {
             let mut amplitudes = [0.0; 32];
-            let mut cutoffs = [0.0; 32];
             let mut active_count = 0;
             let mut modulation = [0.0; 32];
-            for n in 0..rest.len() {
-                amplitudes[n] = self.state.envelope.generate_sample();
-                cutoffs[n] = self.state.cutoff_envelope.generate_sample()
-                    * self.state.velocity_cutoff_amount;
+            for amplitude in &mut amplitudes[..rest.len()] {
+                *amplitude = self.state.envelope.generate_sample();
                 active_count += usize::from(self.state.envelope.is_active());
                 self.state.envelope.update_sample();
-                self.state.cutoff_envelope.update_sample();
             }
             rest.fill([0.0; 2]);
             let mono = std::slice::from_ref(mono_gains);
@@ -707,13 +703,16 @@ impl Voice {
                 }
             }
             if matches!(self.state.filter_type, FilterType::None) {
+                // 再有効化に備え、発振停止後も含めて区間全体を進める。
+                self.state.cutoff_envelope.advance_samples(rest.len());
                 for (sample, amplitude) in rest.iter_mut().zip(amplitudes) {
                     *sample = sample.map(|value| value * amplitude);
                 }
                 continue;
             }
             for (n, sample) in rest.iter_mut().enumerate() {
-                let cents = cutoffs[n];
+                let cents = self.state.cutoff_envelope.generate_sample()
+                    * self.state.velocity_cutoff_amount;
                 if cents != self.state.cutoff_modulation.0 {
                     #[cfg(any(windows, test))]
                     let ratio = match shared_cutoffs.as_deref_mut() {
@@ -731,6 +730,7 @@ impl Voice {
                     &self.filter_parameters(),
                     sample_rate,
                 );
+                self.state.cutoff_envelope.update_sample();
             }
         }
     }
@@ -932,10 +932,10 @@ mod tests {
         serial.set_filter(FilterType::LowPass2, 1200.0, 2.0);
         let mut series = serial.clone();
         let mut cached = serial.clone();
-        for block in 0..22 {
+        for block in 0..25 {
             for voice in [&mut serial, &mut series, &mut cached] {
                 match block {
-                    1 | 8 | 20 => voice.note_off(note),
+                    1 | 8 | 20 | 23 => voice.note_off(note),
                     2 => {} // 残響だけが続く。
                     3 => voice.stop(),
                     5 => voice.set_cutoff_amount(0.0),
@@ -976,6 +976,18 @@ mod tests {
                         assert!(voice.note_on(note, 0.0, 1.0));
                     }
                     17..=19 | 21 => {} // Hold、Sustainへの遷移、Sustain、変調終了後。
+                    // 位相変調中にフィルタを外し、音量停止後もカットオフのReleaseを進める。
+                    22 => {
+                        voice.set_phase_modulation([0.35, 0.25]);
+                        voice.set_parameters(Waveform::Sine, shape, 1, 0.0, PhaseMode::Keep);
+                        voice.set_filter(FilterType::None, 1200.0, 2.0);
+                        voice.set_cutoff_envelope(DEFAULT_ENVELOPE, 2400.0);
+                        assert!(voice.note_on(note, 0.0, 1.0));
+                    }
+                    24 => {
+                        voice.set_filter(FilterType::LowPass2, 1200.0, 2.0);
+                        assert!(voice.note_on(note, 0.0, 1.0));
+                    }
                     _ => assert!(voice.note_on(note, 0.0, 1.0)),
                 }
             }
@@ -992,7 +1004,7 @@ mod tests {
                 assert_eq!(cached.state.cutoff_modulation.0, cents);
             }
             for output in [a, b] {
-                if block == 3 {
+                if block == 3 || block == 23 {
                     assert_eq!(output, [[0.0; 2]; 32]);
                     assert_eq!(output, expected);
                     continue;
