@@ -504,20 +504,19 @@ impl Oscillator {
                 .enumerate()
             {
                 let hz = (input.frequency_hz * ratio).min(f64::MAX);
-                // 通常波形と位相変調で同じ帯域の係数を使う。
-                if input.waveform != Waveform::Noise
-                    && (input.phase_modulated || input.waveform != Waveform::Sine)
-                {
-                    self.state.bands[k] = self
-                        .tables
-                        .select(input.waveform, (hz / sample_rate).min(1.0));
-                }
                 // 通常音程では剰余を省く。高周波では除算のオーバーフローを防ぐ。
                 *increment = if hz < sample_rate {
                     hz
                 } else {
                     hz % sample_rate
                 } / sample_rate;
+                // 通常音程は位相増分を帯域選択にも使う。剰余を取った場合だけ1に飽和する。
+                if input.waveform != Waveform::Noise
+                    && (input.phase_modulated || input.waveform != Waveform::Sine)
+                {
+                    let normalized = if hz < sample_rate { *increment } else { 1.0 };
+                    self.state.bands[k] = self.tables.select(input.waveform, normalized);
+                }
             }
             self.state.frequency_input = frequency;
         }

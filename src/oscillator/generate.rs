@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 #[path = "spectrum.rs"]
 mod spectrum;
 
-const BANDS: usize = 27;
+pub(super) const BANDS: usize = 27;
 
 // floor(2^(k/2)), k=0..28 の重複する 1, 2 を除く。
 const fn harmonic(i: usize) -> usize {
@@ -47,6 +47,8 @@ const CELLS: (usize, usize) = {
 #[repr(align(32))]
 pub(super) struct Cell(pub [f64; 4]);
 
+// 帯域を選択する際に、各帯域の係数の参照と周期長を1キャッシュラインで読む。
+#[repr(align(64))]
 pub(super) struct Table {
     pub length: f64,
     pub harmonic: f64,

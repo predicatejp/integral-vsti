@@ -27,6 +27,7 @@ impl Selection {
                 v + (f(self.lo) - v) * self.mix
             }
     }
+    #[inline]
     pub fn generate_modulated_sample(self, a: f64, b: f64, c: f64) -> f64 {
         let (mut x, mut y, mut z) = (a, b, c);
         if x > y {
@@ -96,40 +97,47 @@ impl Table {
             (gb - ga) / d
         }
     }
+    #[inline]
     fn second<const FOLDED: bool>(&self, a: f64, b: f64, c: f64) -> f64 {
         let span = c - a;
         if span * self.length < 1. {
-            let (i, x, sign) = self.loc::<FOLDED>(a);
-            let direction = sign;
-            let y = x + (b - a) * self.length * direction;
-            let z = x + span * self.length * direction;
-            if z <= 1.0 && (!FOLDED || z >= 0.0) {
-                let p = self.coefficients(i);
-                let e1 = x + y + z;
-                let e2 = x * y + x * z + y * z;
-                let h2 = e1 * e1 - e2;
-                let h3 = e1 * h2 - e2 * e1 + x * y * z;
-                return sign * self.scale * (p[2] + p[3] * e1 + p[4] * h2 + p[5] * h3);
-            }
-            // Across a cell boundary, integrate the raw cubic over the triangle.
-            // The seven-point degree-5 rule avoids subtracting nearly equal primitives.
-            let mut y = 0.225 * self.raw::<FOLDED>((a + b + c) / 3.);
-            for (t, w) in [
-                (0.059715871789770, 0.132394152788506),
-                (0.797426985353087, 0.125939180544827),
-            ] {
-                let s = (1. - t) * 0.5;
-                y += w
-                    * (self.raw::<FOLDED>(t * a + s * (b + c))
-                        + self.raw::<FOLDED>(t * b + s * (a + c))
-                        + self.raw::<FOLDED>(t * c + s * (a + b)));
-            }
-            return y;
+            return self.near::<FOLDED>(a, b, c, span);
         }
         let ga = self.p2::<FOLDED>(a);
         let gb = self.p2::<FOLDED>(b);
         let gc = self.p2::<FOLDED>(c);
         2. * (self.sec::<FOLDED>(b, c, gb, gc) - self.sec::<FOLDED>(a, b, ga, gb)) / span
+    }
+
+    // 近接位相用の積分は帯域ごとの通常の差商と分離する。
+    #[inline(never)]
+    fn near<const FOLDED: bool>(&self, a: f64, b: f64, c: f64, span: f64) -> f64 {
+        let (i, x, sign) = self.loc::<FOLDED>(a);
+        let direction = sign;
+        let y = x + (b - a) * self.length * direction;
+        let z = x + span * self.length * direction;
+        if z <= 1.0 && (!FOLDED || z >= 0.0) {
+            let p = self.coefficients(i);
+            let e1 = x + y + z;
+            let e2 = x * y + x * z + y * z;
+            let h2 = e1 * e1 - e2;
+            let h3 = e1 * h2 - e2 * e1 + x * y * z;
+            return sign * self.scale * (p[2] + p[3] * e1 + p[4] * h2 + p[5] * h3);
+        }
+        // Across a cell boundary, integrate the raw cubic over the triangle.
+        // The seven-point degree-5 rule avoids subtracting nearly equal primitives.
+        let mut y = 0.225 * self.raw::<FOLDED>((a + b + c) / 3.);
+        for (t, w) in [
+            (0.059715871789770, 0.132394152788506),
+            (0.797426985353087, 0.125939180544827),
+        ] {
+            let s = (1. - t) * 0.5;
+            y += w
+                * (self.raw::<FOLDED>(t * a + s * (b + c))
+                    + self.raw::<FOLDED>(t * b + s * (a + c))
+                    + self.raw::<FOLDED>(t * c + s * (a + b)));
+        }
+        y
     }
 }
 

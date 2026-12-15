@@ -4,7 +4,7 @@
 //! 帯域ごとのFourier級数を、対称性と事前計算した4点Lagrange補間で読む。
 
 use super::Waveform;
-use super::generate::{Table, Tables};
+use super::generate::{BANDS, Table, Tables};
 
 impl Table {
     #[inline]
@@ -56,10 +56,7 @@ fn band_index(increment: f64, tables: &[Table]) -> usize {
     // 各オクターブ内の追加の境界は最大1個なので、実周波数で1回だけ補正する。
     let exponent = ((increment.to_bits() >> 52) & 0x7ff) as usize;
     let bucket = exponent.saturating_sub(1007);
-    let candidate = tables
-        .len()
-        .saturating_sub(2 * bucket)
-        .min(tables.len() - 1);
+    let candidate = BANDS.saturating_sub(2 * bucket).min(BANDS - 1);
     candidate.saturating_sub(usize::from(tables[candidate].harmonic * increment >= 0.5))
 }
 
