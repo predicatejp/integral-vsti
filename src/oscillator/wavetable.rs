@@ -85,6 +85,17 @@ fn tables(wave: Waveform) -> &'static [Table] {
     }
 }
 
+/// 通常波形と位相変調用の原始関数で共通の帯域を選ぶ。
+#[inline]
+pub(super) fn band_index(increment: f64, harmonic: impl FnOnce(usize) -> f64) -> usize {
+    // 正規化周波数の指数で候補IDを引く。1007は2^-16のbiased exponent。
+    // 各オクターブ内の追加の境界は最大1個なので、実周波数で1回だけ補正する。
+    let exponent = ((increment.to_bits() >> 52) & 0x7ff) as usize;
+    let bucket = exponent.saturating_sub(1007).min(data::BAND_IDS.len() - 1);
+    let candidate = usize::from(data::BAND_IDS[bucket]);
+    candidate.saturating_sub(usize::from(harmonic(candidate) * increment >= 0.5))
+}
+
 /// 周波数・波形変更時に選ぶ読出し設定。OscillatorStateがユニゾンごとに保持する。
 #[derive(Clone, Copy)]
 pub(super) struct Selection {
@@ -110,13 +121,7 @@ impl Selection {
     #[inline(never)] // 帯域選択は入力変更時だけ行い、毎サンプルの入力比較へ展開しない。
     pub fn new(wave: Waveform, increment: f64) -> Self {
         let tables = tables(wave);
-        // 正規化周波数の指数で候補IDを引く。1007は2^-16のbiased exponent。
-        // 各オクターブ内の追加の境界は最大1個なので、実周波数で1回だけ補正する。
-        let exponent = ((increment.to_bits() >> 52) & 0x7ff) as usize;
-        let bucket = exponent.saturating_sub(1007).min(data::BAND_IDS.len() - 1);
-        let candidate = usize::from(data::BAND_IDS[bucket]);
-        let index =
-            candidate.saturating_sub(usize::from(tables[candidate].harmonic * increment >= 0.5));
+        let index = band_index(increment, |i| tables[i].harmonic);
         let rich = &tables[index];
         // 最高倍音がNyquistを超える前に、最後の10%の区間で除去し終える。
         let mix = ((increment * rich.harmonic * 2.0 - 0.9) * 10.0).clamp(0.0, 1.0);
