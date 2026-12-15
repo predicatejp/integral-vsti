@@ -17,6 +17,29 @@ fn git(args: &[&str]) -> Option<String> {
     })
 }
 
+// タグ由来の値はホスト、ビルド情報、配布ファイル名に共通で使う。
+fn is_semver(version: &str) -> bool {
+    fn number(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
+    }
+
+    fn identifiers(s: &str, prerelease: bool) -> bool {
+        s.split('.').all(|id| {
+            !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && (!prerelease || !id.bytes().all(|b| b.is_ascii_digit()) || number(id))
+        })
+    }
+
+    let mut parts = version.splitn(2, '+');
+    let mut base = parts.next().unwrap().splitn(2, '-');
+    let mut core = base.next().unwrap().split('.');
+    (0..3).all(|_| core.next().is_some_and(number))
+        && core.next().is_none()
+        && base.next().is_none_or(|pre| identifiers(pre, true))
+        && parts.next().is_none_or(|build| identifiers(build, false))
+}
+
 fn main() {
     for variable in ["INTEGRAL_COMMIT", "INTEGRAL_RELEASE_VERSION"] {
         println!("cargo:rerun-if-env-changed={variable}");
@@ -88,11 +111,7 @@ fn main() {
     let display_version = release.as_deref().unwrap_or("dev");
     let version = if let Some(release) = release.as_deref() {
         let release = release.strip_prefix('v').unwrap_or(release);
-        assert_eq!(
-            release,
-            &env::var("CARGO_PKG_VERSION").unwrap(),
-            "Release version must match Cargo.toml"
-        );
+        assert!(is_semver(release), "Invalid release version");
         assert!(!dirty, "Official releases require a clean working tree");
         release.to_owned()
     } else {
