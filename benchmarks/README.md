@@ -5,12 +5,12 @@
 
 ## 標準性能回帰スイート
 
-`standard.rs`は62ケース（音色と演奏31・オートメーション26・VST3処理5）です。発振器・音量／カットオフAHDSR・各Voiceのフィルタ、Voice合成後の3エフェクトスロット・EQ・Limiter・Masterを通して測定します。全パラメーターを明示し、製品の初期値変更から独立させています。単体エフェクトは先頭スロット、連結ケースは3スロットをすべて使います。
+`standard.rs`は64ケース（音色と演奏31・オートメーション26・VST3処理7）です。発振器・音量／カットオフAHDSR・各Voiceのフィルタ、Voice合成後の3エフェクトスロット・EQ・Limiter・Masterを通して測定します。全パラメーターを明示し、製品の初期値変更から独立させています。単体エフェクトは先頭スロット、連結ケースは3スロットをすべて使います。
 変更前・変更後のGit worktreeを指定し、同一のハーネス・コンパイラー・最適化オプションでそれぞれの`src/`のコピーをビルドします。
 設定配列を値渡しする旧Rust APIには`owned_parameter_api`のcfgで呼出しを適応します。設定値・変更時刻は共通とし、現行APIには製品と同じ変更候補を渡します。
 基準値JSONを後日の測定と比較する方式は使わず、同じ実験の同じブロック内で変更前後を対応付けます。
 固定設定のケースはノート境界で区切って`Synthesizer::generate_samples`を呼び、オートメーション中は各サンプルの設定を適用して`generate_sample`を呼びます。
-Pitch Bendは`set_pitch_bend`を使い、テンポは`delay-tempo`を除き各音声ブロックで120 BPMを通知します。`vst3-`の5ケースは`vst3.rs`から本体の`IAudioProcessor::process`を呼びます。
+Pitch Bendは`set_pitch_bend`を使い、テンポは`delay-tempo`を除き各音声ブロックで120 BPMを通知します。`vst3-`の7ケースは`vst3.rs`から本体の`IAudioProcessor::process`を呼びます。
 
 [41ケースの構成と検証結果（2026-11-13）](https://github.com/predicatejp/integral-vsti/wiki/Standard-performance-suite-2026-11-13)をWikiにまとめています。
 
@@ -181,7 +181,7 @@ Cutoff・波形・フィルタ段数は本体の`holds_between_points`に従い�
 
 ### VST3処理
 
-ステレオのfloat64出力で、イベントとパラメーターのキュー読み取りから出力バッファへの書き込みまでを計測します。初期音色はSine、Phase Keep、Attack 0 ms、ベロシティ0.8です。32音のケースを除きノート48を保持します。
+ステレオのfloat64出力で、イベントとパラメーターのキュー読み取りから出力バッファへの書き込みまでを計測します。Phase Keep、ベロシティ0.8は共通です。`vst3-fx-eq-ramp`以外はSine、Attack 0 msで、単音のケースではノート48を保持します。
 
 | ケース | 各ブロックの入力 |
 | --- | --- |
@@ -190,6 +190,8 @@ Cutoff・波形・フィルタ段数は本体の`holds_between_points`に従い�
 | `vst3-first-point` | 先頭1点でMaster −12／−6 dBを切替 |
 | `vst3-multi-queue` | 末尾にMaster −12／−6 dBとPan −50／+50%の2キューを渡し、両方を線形補間 |
 | `vst3-discrete` | 中央1点でSaw／Squareを切替 |
+| `vst3-master-ramp` | 末尾1点でMaster −12／−6 dBだけを線形補間 |
+| `vst3-fx-eq-ramp` | `saw-chords`の4音 [48,55,60,64] を保持。FX1のSoft Distortion（Gain +9 dB）と`eq-keys`のEQを有効にし、末尾にMix 10／50%とMid Gain +6／−6 dBの2キューを渡して線形補間 |
 
 ## コンポーネント別マイクロベンチマーク
 

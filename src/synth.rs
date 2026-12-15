@@ -180,7 +180,7 @@ impl Synthesizer {
             self.state.effects.set_parameters(values, &changes);
         }
         // Voiceへ渡す入力が同じなら、合成後の処理だけを更新して終える。
-        if !changes.any(0, 13) && !changes.any(14, 31) && !changes.any(130, parameters::COUNT) {
+        if !parameters::affects_voices(changes.words()) {
             self.save_parameters(values, &changes);
             return true;
         }
@@ -417,6 +417,12 @@ impl Synthesizer {
 
     /// パラメーターとノートが一定の区間を、Voiceごとのサンプル系列で加算する。
     pub fn generate_samples(&mut self, output: &mut [[f64; 2]]) {
+        self.mix_samples(output);
+        self.finish_samples(output);
+    }
+
+    /// Voiceの入力が一定の区間を合成し、全体エフェクトに入る前の音声を返す。
+    pub fn mix_samples(&mut self, output: &mut [[f64; 2]]) {
         if output.is_empty() {
             return;
         }
@@ -429,8 +435,6 @@ impl Synthesizer {
             && parameters::plain_for::<19>(self.state.parameters[19]) != 0.0
         {
             self.mix_cached_samples(output);
-            self.state.effects.process_samples(output);
-            self.finish_samples(output);
             return;
         }
         if let Some((first, rest)) = self.state.voices[..self.state.used_voices].split_first_mut() {
@@ -459,8 +463,6 @@ impl Synthesizer {
         } else {
             output.fill([0.0; 2]);
         }
-        self.state.effects.process_samples(output);
-        self.finish_samples(output);
     }
 
     /// 32サンプルごとにVoiceを巡回し、同時刻のカットオフ倍率を共用する。
@@ -502,6 +504,11 @@ impl Synthesizer {
             self.update_unused_sample();
         }
         let sum = self.mix_sample();
+        self.finish_sample(sum)
+    }
+
+    /// その時刻の設定でVoice合成後の処理を適用する。
+    pub fn finish_sample(&mut self, sum: [f64; 2]) -> [f64; 2] {
         let processed = self.state.effects.process_sample(sum);
         let equalized = self.state.eq.process_sample(processed);
         self.state
@@ -510,9 +517,10 @@ impl Synthesizer {
             .map(|value| value * self.state.master_gain)
     }
 
-    /// EQ・Limiter・Masterを系列で適用する。
+    /// 設定が一定の区間に全体エフェクト・EQ・Limiter・Masterを順に適用する。
     #[inline(never)]
     fn finish_samples(&mut self, samples: &mut [[f64; 2]]) {
+        self.state.effects.process_samples(samples);
         if self.state.eq.enabled() {
             for sample in &mut *samples {
                 *sample = self.state.eq.process_sample(*sample);

@@ -1159,6 +1159,7 @@ fn generate_output_samples(
     };
     let mut nonzero = 0;
     let mut values = None;
+    let mut samples = [[0.0; 2]; 32];
     while !range.is_empty()
         && let Some(block) = automation
     {
@@ -1176,15 +1177,26 @@ fn generate_output_samples(
             }
         } else {
             let values = values.get_or_insert_with(|| synth.parameters());
-            for offset in range.start..end {
-                apply_parameters(plugin, synth, block, offset, values);
-                nonzero |= write(offset as usize, synth.generate_sample());
+            if end - range.start == 1 || parameters::affects_voices(block.mask) {
+                for offset in range.start..end {
+                    apply_parameters(plugin, synth, block, offset, values);
+                    nonzero |= write(offset as usize, synth.generate_sample());
+                }
+            } else {
+                // 次のノートを越えずにVoiceだけを先に合成し、後段の設定は各時刻に適用する。
+                for start in (range.start..end).step_by(samples.len()) {
+                    let count = (end - start).min(samples.len() as i32) as usize;
+                    synth.mix_samples(&mut samples[..count]);
+                    for (offset, &sum) in (start..end).zip(&samples[..count]) {
+                        apply_parameters(plugin, synth, block, offset, values);
+                        nonzero |= write(offset as usize, synth.finish_sample(sum));
+                    }
+                }
             }
         }
         range.start = end;
     }
 
-    let mut samples = [[0.0; 2]; 32];
     for start in (range.start..range.end).step_by(samples.len()) {
         let count = (range.end - start).min(samples.len() as i32) as usize;
         synth.generate_samples(&mut samples[..count]);

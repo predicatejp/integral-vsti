@@ -577,8 +577,19 @@ mod suite_tests {
             let mut plain = BASE;
             plain[1] = 0.;
             plain[12] = 0.;
-            let voices = if matches!(input, Input::Notes) { 32 } else { 1 };
-            plain[8] = voices as f64;
+            let voices = match input {
+                Input::Notes => {
+                    plain[8] = 32.;
+                    32
+                }
+                Input::FxEqRamp => {
+                    for &(k, value) in CHORD.iter().chain(SOFT).chain(EQ) {
+                        plain[k] = value;
+                    }
+                    4
+                }
+                _ => 1,
+            };
             let mut synth = synth::Synthesizer::new();
             assert!(synth.set_sample_rate(48000.));
             let mut values = std::array::from_fn(|i| parameters::to_normalized(i, plain[i]));
@@ -591,14 +602,20 @@ mod suite_tests {
                 };
                 let previous = values;
                 for i in 0..BLOCK {
+                    let t = (i + 1) as f64 / BLOCK as f64;
+                    let ramp = |k: usize, target| {
+                        previous[k] * (1. - t) + parameters::to_normalized(k, target) * t
+                    };
                     match input {
                         Input::First => values[13] = parameters::to_normalized(13, volume),
+                        Input::MasterRamp => values[13] = ramp(13, volume),
+                        Input::FxEqRamp => {
+                            values[33] = ramp(33, if b % 2 == 0 { 10. } else { 50. });
+                            values[38] = ramp(38, if b % 2 == 0 { 6. } else { -6. });
+                        }
                         Input::Ramps => {
-                            let t = (i + 1) as f64 / BLOCK as f64;
-                            for (k, target) in [(13, volume), (21, pan)] {
-                                values[k] = previous[k] * (1. - t)
-                                    + parameters::to_normalized(k, target) * t;
-                            }
+                            values[13] = ramp(13, volume);
+                            values[21] = ramp(21, pan);
                         }
                         Input::Step if i == BLOCK / 2 => {
                             values[0] = parameters::to_normalized(0, wave)
@@ -611,7 +628,11 @@ mod suite_tests {
                             let note = Note {
                                 id,
                                 channel: 0,
-                                pitch: 48 + id as i16,
+                                pitch: if matches!(input, Input::FxEqRamp) {
+                                    [48, 55, 60, 64][id as usize]
+                                } else {
+                                    48 + id as i16
+                                },
                             };
                             assert!(synth.note_on(note, 0., 0.8));
                         }
