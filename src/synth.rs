@@ -180,7 +180,7 @@ impl Synthesizer {
             self.state.effects.set_parameters(values, &changes);
         }
         // Voiceへ渡す入力が同じなら、合成後の処理だけを更新して終える。
-        if !changes.affects_voices() {
+        if !changes.any(0, 13) && !changes.any(14, 31) && !changes.any(130, parameters::COUNT) {
             self.save_parameters(values, &changes);
             return true;
         }
@@ -425,9 +425,25 @@ impl Synthesizer {
         self.finish_samples(output);
     }
 
-    /// Voiceの入力が一定の空でない区間を、全体エフェクトの直前まで合成する。
-    #[inline(always)] // 通常の一括生成でVoiceとエフェクトの間に呼び出しを増やさない。
-    pub fn mix_samples(&mut self, output: &mut [[f64; 2]]) {
+    /// Voiceの入力が一定の区間を合成し、各時刻の後段設定を出力に適用する。
+    #[inline(never)] // 出力形式ごとにVoiceの合成処理を展開しない。
+    pub fn generate_post_mix_samples(
+        &mut self,
+        output: &mut [[f64; 2]],
+        mut update: impl FnMut(&mut Self, usize),
+    ) {
+        if output.is_empty() {
+            return;
+        }
+        self.mix_samples(output);
+        for (offset, sample) in output.iter_mut().enumerate() {
+            update(self, offset);
+            *sample = self.finish_sample(*sample);
+        }
+    }
+
+    #[inline(always)]
+    fn mix_samples(&mut self, output: &mut [[f64; 2]]) {
         debug_assert!(!output.is_empty());
         if self.state.unused_pending {
             self.update_unused_sample();
@@ -511,7 +527,8 @@ impl Synthesizer {
     }
 
     /// その時刻の設定でVoice合成後の処理を適用する。
-    pub fn finish_sample(&mut self, sum: [f64; 2]) -> [f64; 2] {
+    #[inline(always)]
+    fn finish_sample(&mut self, sum: [f64; 2]) -> [f64; 2] {
         let processed = self.state.effects.process_sample(sum);
         let equalized = self.state.eq.process_sample(processed);
         self.state

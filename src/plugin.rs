@@ -1160,68 +1160,54 @@ fn generate_output_samples(
     let mut nonzero = 0;
     let mut values = None;
     let mut samples = [[0.0; 2]; 32];
-    while !range.is_empty()
-        && let Some(block) = automation
-    {
-        let end = range.end.min(block.buffered_end());
-        if range.start >= end {
-            *automation = None;
-            break;
-        }
-        if block.mask == PITCH_ONLY {
-            // Pitch Bendだけの区間は、音色設定の複製・比較を必要としない。
-            let bend = &mut block.points[parameters::PITCH_BEND_INDEX];
-            for offset in range.start..end {
-                synth.set_pitch_bend(bend.value_at(offset));
-                nonzero |= write(offset as usize, synth.generate_sample());
+    while !range.is_empty() {
+        let mut end = range.end;
+        if let Some(block) = automation {
+            end = end.min(block.buffered_end());
+            if range.start >= end {
+                *automation = None;
+                continue;
             }
-        } else {
-            let values = values.get_or_insert_with(|| synth.parameters());
+            if block.mask == PITCH_ONLY {
+                // Pitch Bendだけの区間は、音色設定の複製・比較を必要としない。
+                let bend = &mut block.points[parameters::PITCH_BEND_INDEX];
+                for offset in range.start..end {
+                    synth.set_pitch_bend(bend.value_at(offset));
+                    nonzero |= write(offset as usize, synth.generate_sample());
+                }
+                range.start = end;
+                continue;
+            }
             if end - range.start == 1 || parameters::automation_affects_voices(block.mask) {
+                let values = values.get_or_insert_with(|| synth.parameters());
                 for offset in range.start..end {
                     apply_parameters(plugin, synth, block, offset, values);
                     nonzero |= write(offset as usize, synth.generate_sample());
                 }
+                range.start = end;
+                continue;
+            }
+        }
+
+        // 後段だけの変更中も、次のノートを越えずにVoiceをまとめて合成する。
+        for start in (range.start..end).step_by(samples.len()) {
+            let count = (end - start).min(samples.len() as i32) as usize;
+            let chunk = &mut samples[..count];
+            if let Some(block) = automation {
+                let values = values.get_or_insert_with(|| synth.parameters());
+                synth.generate_post_mix_samples(chunk, |synth, offset| {
+                    apply_parameters(plugin, synth, block, start + offset as i32, values);
+                });
             } else {
-                // 次のノートを越えずにVoiceだけを先に合成し、後段の設定は各時刻に適用する。
-                for start in (range.start..end).step_by(samples.len()) {
-                    let count = (end - start).min(samples.len() as i32) as usize;
-                    let chunk = &mut samples[..count];
-                    generate_post_mix_samples(plugin, synth, block, values, start, chunk);
-                    for (offset, &sample) in chunk.iter().enumerate() {
-                        nonzero |= write(start as usize + offset, sample);
-                    }
-                }
+                synth.generate_samples(chunk);
+            }
+            for (offset, &sample) in chunk.iter().enumerate() {
+                nonzero |= write(start as usize + offset, sample);
             }
         }
         range.start = end;
     }
-
-    for start in (range.start..range.end).step_by(samples.len()) {
-        let count = (range.end - start).min(samples.len() as i32) as usize;
-        synth.generate_samples(&mut samples[..count]);
-        for (offset, &sample) in samples[..count].iter().enumerate() {
-            nonzero |= write(start as usize + offset, sample);
-        }
-    }
     nonzero
-}
-
-/// 出力精度やバッファの有無によらず、Voiceの一括生成を共通の処理にまとめる。
-#[inline(never)]
-fn generate_post_mix_samples(
-    plugin: &Plugin,
-    synth: &mut Synthesizer,
-    block: &mut BlockAutomation<'_>,
-    values: &mut [f64; parameters::COUNT],
-    start: i32,
-    samples: &mut [[f64; 2]],
-) {
-    synth.mix_samples(samples);
-    for (offset, sample) in samples.iter_mut().enumerate() {
-        apply_parameters(plugin, synth, block, start + offset as i32, values);
-        *sample = synth.finish_sample(*sample);
-    }
 }
 
 fn apply_parameters(

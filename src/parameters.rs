@@ -96,20 +96,15 @@ pub const fn control_kind(index: usize) -> usize {
 /// 1回の比較で得た変更位置を、Synthと各エフェクトへ共有する。
 pub(crate) struct ParameterChanges([u64; COUNT.div_ceil(64)]);
 
-/// ホストの変更候補は音色設定に加えてProgramとPitch Bendも判定する。
+/// Master Volume（13）とFX・EQ・Limiter（31〜129）だけならVoiceの入力は変わらない。
+/// ホストから届くProgramとPitch Bendも判定する。
 #[inline]
 pub(crate) fn automation_affects_voices(mask: automation::AutomationMask) -> bool {
     let changes = ParameterChanges(mask);
-    changes.affects_voices() || changes.any(COUNT, HOST_COUNT)
+    changes.any(0, 13) || changes.any(14, 31) || changes.any(130, HOST_COUNT)
 }
 
 impl ParameterChanges {
-    /// Master Volume（13）とFX・EQ・Limiter（31〜129）だけならVoiceの入力は変わらない。
-    #[inline]
-    pub fn affects_voices(&self) -> bool {
-        self.any(0, 13) || self.any(14, 31) || self.any(130, COUNT)
-    }
-
     #[inline]
     pub fn new(values: &[f64; COUNT], previous: &[f64; COUNT]) -> Self {
         use std::arch::x86_64::*;
