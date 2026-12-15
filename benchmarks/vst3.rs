@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! IAudioProcessor::process のイベント・変更キューを含む計測。
 
-use crate::{BASE, abi::*, parameters};
+use crate::{BASE, CHORD, EQ, SOFT, abi::*, parameters};
 use std::ptr::{self, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -30,13 +30,17 @@ pub enum Input {
     First,
     Ramps,
     Step,
+    MasterRamp,
+    FxEqRamp,
 }
-pub const CASES: [(&str, Input); 5] = [
+pub const CASES: [(&str, Input); 7] = [
     ("vst3-steady", Input::Steady),
     ("vst3-32-notes", Input::Notes),
     ("vst3-first-point", Input::First),
     ("vst3-multi-queue", Input::Ramps),
     ("vst3-discrete", Input::Step),
+    ("vst3-master-ramp", Input::MasterRamp),
+    ("vst3-fx-eq-ramp", Input::FxEqRamp),
 ];
 
 pub struct Playback {
@@ -81,12 +85,21 @@ impl Playback {
         let mut plain = BASE;
         plain[1] = 0.;
         plain[12] = 0.;
-        let chord = matches!(input, Input::Notes);
-        if chord {
-            plain[8] = 32.;
-        }
+        let notes = match input {
+            Input::Notes => {
+                plain[8] = 32.;
+                0
+            }
+            Input::FxEqRamp => {
+                for &(index, value) in CHORD.iter().chain(SOFT).chain(EQ) {
+                    plain[index] = value;
+                }
+                4
+            }
+            _ => 1,
+        };
         let initial: [_; parameters::COUNT] = std::array::from_fn(|i| Point::new(i, 0, plain[i]));
-        playback.process_samples(&mut [], &mut [], i32::from(!chord), &initial);
+        playback.process_samples(&mut [], &mut [], notes, &initial);
         playback
     }
 
@@ -101,6 +114,22 @@ impl Playback {
                 Input::Steady => self.process_samples(l, r, 0, &[]),
                 Input::Notes => self.process_samples(l, r, 32, &[]),
                 Input::First => self.process_samples(l, r, 0, &[Point::new(13, 0, volume)]),
+                Input::MasterRamp => {
+                    self.process_samples(l, r, 0, &[Point::new(13, n - 1, volume)])
+                }
+                Input::FxEqRamp => {
+                    let (mix, mid) = if self.alternate {
+                        (50., -6.)
+                    } else {
+                        (10., 6.)
+                    };
+                    self.process_samples(
+                        l,
+                        r,
+                        0,
+                        &[Point::new(33, n - 1, mix), Point::new(38, n - 1, mid)],
+                    );
+                }
                 Input::Ramps => {
                     let pan = if self.alternate { 50. } else { -50. };
                     self.process_samples(
@@ -205,8 +234,8 @@ unsafe extern "system" fn note_count(this: This) -> i32 {
     // SAFETY: Eventsの先頭がこの関数表を指す。
     unsafe { (*this.cast::<Events>()).1 }
 }
-unsafe extern "system" fn note(_: This, i: i32, out: *mut Event) -> TResult {
-    // SAFETY: processがEvent 1件の書き込み領域を渡す。
+unsafe extern "system" fn note(this: This, i: i32, out: *mut Event) -> TResult {
+    // SAFETY: process中はEventsが有効で、iはノート数未満。outはEvent 1件の書き込み領域。
     unsafe {
         out.write(Event {
             bus_index: 0,
@@ -217,7 +246,11 @@ unsafe extern "system" fn note(_: This, i: i32, out: *mut Event) -> TResult {
             payload: EventPayload {
                 note_on: NoteOnEvent {
                     channel: 0,
-                    pitch: 48 + i as i16,
+                    pitch: if (*this.cast::<Events>()).1 == 4 {
+                        [48, 55, 60, 64][i as usize]
+                    } else {
+                        48 + i as i16
+                    },
                     tuning: 0.,
                     velocity: 0.8,
                     length: 0,

@@ -420,6 +420,31 @@ impl Synthesizer {
         if output.is_empty() {
             return;
         }
+        self.mix_samples(output);
+        self.state.effects.process_samples(output);
+        self.finish_samples(output);
+    }
+
+    /// Voiceの入力が一定の区間を合成し、各時刻の後段設定を出力に適用する。
+    #[inline(never)] // 出力形式ごとにVoiceの合成処理を展開しない。
+    pub fn generate_post_mix_samples(
+        &mut self,
+        output: &mut [[f64; 2]],
+        mut update: impl FnMut(&mut Self, usize),
+    ) {
+        if output.is_empty() {
+            return;
+        }
+        self.mix_samples(output);
+        for (offset, sample) in output.iter_mut().enumerate() {
+            update(self, offset);
+            *sample = self.finish_sample(*sample);
+        }
+    }
+
+    #[inline(always)]
+    fn mix_samples(&mut self, output: &mut [[f64; 2]]) {
+        debug_assert!(!output.is_empty());
         if self.state.unused_pending {
             self.update_unused_sample();
         }
@@ -429,8 +454,6 @@ impl Synthesizer {
             && parameters::plain_for::<19>(self.state.parameters[19]) != 0.0
         {
             self.mix_cached_samples(output);
-            self.state.effects.process_samples(output);
-            self.finish_samples(output);
             return;
         }
         if let Some((first, rest)) = self.state.voices[..self.state.used_voices].split_first_mut() {
@@ -459,8 +482,6 @@ impl Synthesizer {
         } else {
             output.fill([0.0; 2]);
         }
-        self.state.effects.process_samples(output);
-        self.finish_samples(output);
     }
 
     /// 32サンプルごとにVoiceを巡回し、同時刻のカットオフ倍率を共用する。
@@ -502,6 +523,12 @@ impl Synthesizer {
             self.update_unused_sample();
         }
         let sum = self.mix_sample();
+        self.finish_sample(sum)
+    }
+
+    /// その時刻の設定でVoice合成後の処理を適用する。
+    #[inline(always)]
+    fn finish_sample(&mut self, sum: [f64; 2]) -> [f64; 2] {
         let processed = self.state.effects.process_sample(sum);
         let equalized = self.state.eq.process_sample(processed);
         self.state

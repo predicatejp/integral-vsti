@@ -96,6 +96,14 @@ pub const fn control_kind(index: usize) -> usize {
 /// 1回の比較で得た変更位置を、Synthと各エフェクトへ共有する。
 pub(crate) struct ParameterChanges([u64; COUNT.div_ceil(64)]);
 
+/// Master Volume（13）とFX・EQ・Limiter（31〜129）だけならVoiceの入力は変わらない。
+/// ホストから届くProgramとPitch Bendも判定する。
+#[inline]
+pub(crate) fn automation_affects_voices(mask: automation::AutomationMask) -> bool {
+    let changes = ParameterChanges(mask);
+    changes.any(0, 13) || changes.any(14, 31) || changes.any(130, HOST_COUNT)
+}
+
 impl ParameterChanges {
     #[inline]
     pub fn new(values: &[f64; COUNT], previous: &[f64; COUNT]) -> Self {
@@ -949,6 +957,24 @@ pub fn from_normalized(value: f64) -> Option<Waveform> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_automation_is_detected_alongside_master_effects_and_eq() {
+        let mut post = automation::AutomationMask::default();
+        for i in [13, 108]
+            .into_iter()
+            .chain(34..=41)
+            .chain(EFFECT_SLOTS.into_iter().flatten())
+        {
+            post[i / 64] |= 1 << (i % 64);
+        }
+        assert!(!automation_affects_voices(post));
+        for i in 0..HOST_COUNT {
+            let mut mixed = post;
+            mixed[i / 64] |= 1 << (i % 64);
+            assert_eq!(automation_affects_voices(mixed), mixed != post, "index={i}");
+        }
+    }
 
     #[test]
     fn effect_fields_use_the_same_conversion_in_every_slot() {
