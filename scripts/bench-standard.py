@@ -112,27 +112,35 @@ def run_blocks(names, measure_case, count, cooldown, seed, *, clock=time.perf_co
     return blocks
 
 
+def mnrt(elapsed_ns, audio_ns):
+    # 1ステレオサンプル当たりの処理秒数 × Hz = 実測時間 / 生成した音声の長さ。
+    return 1000 * elapsed_ns / audio_ns
+
+
 def summary(values):
     return dict(mean=statistics.mean(values), sd=statistics.stdev(values),
                 median=statistics.median(values), min=min(values), max=max(values))
 
 
-def paired_statistics(before, after):
+def paired_statistics(before, after, audio_ns):
     if len(before) != len(after) or len(before) < 10:
         raise ValueError("At least 10 complete block pairs are required")
     if not all(math.isfinite(x) and x > 0 for x in [*before, *after]):
-        raise ValueError("Invalid sample time")
+        raise ValueError("Invalid measurement time")
+    # 正規化前の整数nsで差を取り、一定の差に丸め誤差で分散が生じるのを防ぐ。
     differences = [a - b for b, a in zip(before, after)]
-    delta = summary(differences)
-    result = dict(blocks=len(before), before=summary(before), after=summary(after),
-                  difference=delta, differences_ns=differences, df=len(before) - 1,
+    differences_mnrt = [mnrt(d, audio_ns) for d in differences]
+    result = dict(blocks=len(before), before=summary([mnrt(x, audio_ns) for x in before]),
+                  after=summary([mnrt(x, audio_ns) for x in after]), difference=summary(differences_mnrt),
+                  differences_mnrt=differences_mnrt, df=len(before) - 1,
+                  nrt_pass=max(max(before), max(after)) <= audio_ns,
                   t=None, p=None, ci95=None, shapiro_p=None, lag1=None)
     # 差の分散が0のときはt検定を定義できない。p=1で同等と扱わない。
-    if delta["sd"] == 0:
+    if result["difference"]["sd"] == 0:
         return result
     test = stats.ttest_rel(after, before, alternative="two-sided", nan_policy="raise")
     ci = test.confidence_interval(0.95)
-    result.update(t=float(test.statistic), p=float(test.pvalue), ci95=[float(ci.low), float(ci.high)],
+    result.update(t=float(test.statistic), p=float(test.pvalue), ci95=[mnrt(float(x), audio_ns) for x in ci],
                   shapiro_p=float(stats.shapiro(differences).pvalue))
     if statistics.pstdev(differences[:-1]) and statistics.pstdev(differences[1:]):
         result["lag1"] = statistics.correlation(differences[:-1], differences[1:])
@@ -151,7 +159,8 @@ def holm(pvalues):
     return adjusted
 
 
-def analyze(blocks, names):
+def analyze(blocks, names, audio_seconds):
+    audio_ns = audio_seconds * 10**9
     samples = {name: {side: [] for side in SIDES} for name in names}
     expected = {(name, side) for name in names for side in SIDES}
     audio = {}
@@ -166,8 +175,9 @@ def analyze(blocks, names):
             if key in audio and audio[key] != check:
                 raise ValueError("Non-reproducible audio")
             audio[key] = check
-            samples[run["case"]][run["side"]].append(run["ns"])
-    results = {name: paired_statistics(**values) for name, values in samples.items()}
+            run["mnrt"] = mnrt(run["measurement_ns"], audio_ns)
+            samples[run["case"]][run["side"]].append(run["measurement_ns"])
+    results = {name: paired_statistics(**values, audio_ns=audio_ns) for name, values in samples.items()}
     for (name, result), p in zip(results.items(), holm([r["p"] for r in results.values()])):
         result["p_holm"] = p
         result["audio_same"] = audio[(name, "before")] == audio[(name, "after")]
@@ -206,16 +216,20 @@ def compare_audio(results, runs, measure_case, path, frames):
 
 
 def report(results):
+    print("Normalized response time in mNRT (1000 × mean seconds per stereo frame × sample rate in Hz)")
     for name, r in results.items():
         print(f"{name}: blocks={r['blocks']}, df={r['df']}, {r['status']}, audio={'same' if r['audio_same'] else 'changed'}")
+        print(f"  limit=1000 mNRT per run, pass={r['nrt_pass']}")
         print(f"  relative RMS error={r['relative_rms_error']} limit={RELATIVE_RMS_LIMIT} pass={r['audio_pass']}")
         for key in ["before", "after", "difference"]:
             x = r[key]
-            print(f"  {key:10} mean={x['mean']:.4f} sd={x['sd']:.4f} median={x['median']:.4f} min={x['min']:.4f} max={x['max']:.4f} ns")
-        print(f"  t={r['t']} p(two-sided)={r['p']} p(Holm)={r['p_holm']} CI95(per case)={r['ci95']}")
+            print(f"  {key:10} mean={x['mean']:.12g} sd={x['sd']:.12g} median={x['median']:.12g} "
+                  f"min={x['min']:.12g} max={x['max']:.12g} mNRT")
+        print(f"  t={r['t']} p(two-sided)={r['p']} p(Holm)={r['p_holm']} CI95(per case, mNRT)={r['ci95']}")
         print(f"  diagnostics: Shapiro p={r['shapiro_p']}, difference lag-1 r={r['lag1']}")
     print("not_detected means no detected difference, not equivalence or approval.")
-    return int(any(not r["audio_pass"] or r["status"] in ["slower", "undefined"] for r in results.values()))
+    return int(any(not r["nrt_pass"] or not r["audio_pass"] or r["status"] in ["slower", "undefined"]
+                   for r in results.values()))
 
 
 def main():
@@ -267,7 +281,8 @@ def main():
         names = [name for name in names if not args.case or any(name.startswith(p) for p in args.case)]
         if not names:
             parser.error("No matching cases")
-        conditions = dict(schema=5, suite_sha256=hashlib.sha256(b"".join(harness.values())).hexdigest(),
+        conditions = dict(schema=6, metric="mNRT", mnrt_limit=1000,
+                          suite_sha256=hashlib.sha256(b"".join(harness.values())).hexdigest(),
                           rustc=capture("rustc", "--version", "--verbose"), flags=FLAGS,
                           platform=platform.platform(), cpu=cpu,
                           affinity=sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
@@ -282,7 +297,7 @@ def main():
             return measure(binaries[side], name, args.rate, args.block, args.audio_seconds, args.burn_in_ms, output)
 
         blocks = run_blocks(names, measure_case, args.blocks, args.cooldown_seconds, seed)
-        results = analyze(blocks, names)
+        results = analyze(blocks, names, args.audio_seconds)
         compare_audio(results, blocks[0]["runs"], measure_case, Path(temp) / "audio.f64",
                       args.rate * args.audio_seconds)
     args.output.parent.mkdir(parents=True, exist_ok=True)
