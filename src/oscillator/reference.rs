@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! テーブル参照とは独立した、回帰テスト用のFourier級数。
-use super::{Waveform, wavetable};
+use super::{TABLES, Waveform};
 
 fn coefficients(wave: Waveform, increment: f64) -> Vec<f64> {
     let mut bands: Vec<_> = (0..=28)
@@ -51,9 +51,9 @@ pub fn audio_sample(wave: Waveform, phase: f64, increment: f64) -> f64 {
 /// 接続試験用の単発評価。保持位相の進行と段間接続を、実際の読出し波形で照合する。
 pub fn raw_sample(wave: Waveform, phase: f64, increment: f64) -> f64 {
     if wave == Waveform::Sine {
-        super::sine_sample(phase)
+        TABLES.sine_sample(phase)
     } else {
-        wavetable::Selection::new(wave, increment).generate_sample(wave, phase)
+        TABLES.select(wave, increment).generate_sample(wave, phase)
     }
 }
 

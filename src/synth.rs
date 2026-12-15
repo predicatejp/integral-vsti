@@ -5,7 +5,7 @@ use crate::effects::Effects;
 use crate::envelope::DEFAULT_ENVELOPE;
 use crate::eq::Eq;
 use crate::limiter::Limiter;
-use crate::oscillator::{PanningGains, panning_gains};
+use crate::oscillator::{PanningGains, Tables};
 use crate::parameters;
 #[cfg(windows)]
 use crate::voice::CutoffRatioCache;
@@ -48,11 +48,13 @@ pub struct SynthesizerState {
 pub struct Synthesizer {
     /// このコンポーネントの内部状態。
     state: Box<SynthesizerState>,
+    tables: &'static Tables,
 }
 
 impl Synthesizer {
     pub fn new() -> Self {
         Self {
+            tables: Tables::shared(),
             state: Box::new(SynthesizerState {
                 voices: std::array::from_fn(|_| Voice::new()),
                 next_oscillator_id: 0,
@@ -286,7 +288,8 @@ impl Synthesizer {
         }
         if changes.contains(21) {
             self.state.mono_gains =
-                panning_gains(1, 0.0, parameters::to_plain(21, values[21]) / 100.0)[0];
+                self.tables
+                    .panning_gains(1, 0.0, parameters::to_plain(21, values[21]) / 100.0)[0];
         }
         for (osc, volume) in parameters::OSCILLATOR_VOLUMES.into_iter().enumerate() {
             let wave = [0, 23, 26][osc];
@@ -325,7 +328,7 @@ impl Synthesizer {
                 parameters::to_plain(6, previous[6]) as usize
             };
             if count != old_count || changes.contains(21) || (count > 1 && changes.contains(20)) {
-                self.state.panning_gains = panning_gains(
+                self.state.panning_gains = self.tables.panning_gains(
                     count,
                     parameters::to_plain(20, values[20]) / 100.0,
                     parameters::to_plain(21, values[21]) / 100.0,

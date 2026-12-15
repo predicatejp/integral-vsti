@@ -4,25 +4,7 @@
 //! 帯域ごとのFourier級数を、対称性と事前計算した4点Lagrange補間で読む。
 
 use super::Waveform;
-
-#[path = "wavetable_data.rs"]
-mod data;
-
-// 32byteセルを同じ境界に配置し、ベクトル読出しのcacheline跨ぎを避ける。
-#[repr(align(32))]
-struct AlignedCoefficients([u8; include_bytes!("wavetable.bin").len()]);
-static ALIGNED_COEFFICIENTS: AlignedCoefficients =
-    AlignedCoefficients(*include_bytes!("wavetable.bin"));
-static COEFFICIENTS: &[u8] = &ALIGNED_COEFFICIENTS.0;
-
-struct Table {
-    /// 各区間4個のlittle-endian f64係数を格納した位置（バイト）。
-    offset: usize,
-    /// 対称性で省略する前の、1周期の区間数。
-    length: f64,
-    /// このテーブルに含める最高倍音の番号。
-    harmonic: f64,
-}
+use super::generate::{Table, Tables};
 
 impl Table {
     #[inline]
@@ -32,13 +14,8 @@ impl Table {
         // 生成済みテーブルのlengthは最大131072なのでpositionは有限の[0,65536]。
         let index = unsafe { position.to_int_unchecked::<i32>() };
         let t = position - f64::from(index);
-        let at = self.offset + index as u32 as usize * 32;
-        let bytes: &[u8; 32] = COEFFICIENTS[at..at + 32].try_into().unwrap();
-        let coefficient = |i| f64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        coefficient(24)
-            .mul_add(t, coefficient(16))
-            .mul_add(t, coefficient(8))
-            .mul_add(t, coefficient(0))
+        let [a, b, c, d] = self.samples[index as u32 as usize].0;
+        d.mul_add(t, c).mul_add(t, b).mul_add(t, a)
     }
 }
 
@@ -57,12 +34,8 @@ fn read_pair_sample(
         let indexes = _mm_cvttpd_epi32(position);
         let i = _mm_cvtsi128_si32(indexes) as u32 as usize;
         let j = _mm_cvtsi128_si32(_mm_shuffle_epi32::<0x55>(indexes)) as u32 as usize;
-        let at_a = a.offset + i * 32;
-        let at_b = b.offset + j * 32;
-        let bytes_a = &COEFFICIENTS[at_a..at_a + 32];
-        let bytes_b = &COEFFICIENTS[at_b..at_b + 32];
-        let a = _mm256_loadu_pd(bytes_a.as_ptr().cast::<f64>());
-        let b = _mm256_loadu_pd(bytes_b.as_ptr().cast::<f64>());
+        let a = _mm256_loadu_pd(a.samples[i].0.as_ptr());
+        let b = _mm256_loadu_pd(b.samples[j].0.as_ptr());
         let lo = _mm256_unpacklo_pd(a, b);
         let hi = _mm256_unpackhi_pd(a, b);
         let c0 = _mm256_castpd256_pd128(lo);
@@ -76,65 +49,62 @@ fn read_pair_sample(
     }
 }
 
-fn tables(wave: Waveform) -> &'static [Table] {
-    match wave {
-        Waveform::Sawtooth => &data::SAW,
-        Waveform::Square => &data::SQUARE,
-        Waveform::Triangle => &data::TRIANGLE,
-        _ => unreachable!("帯域別テーブルはSaw/Square/Triangle専用"),
-    }
-}
-
 /// 通常波形と位相変調用の原始関数で共通の帯域を選ぶ。
 #[inline]
-pub(super) fn band_index(increment: f64, harmonic: impl FnOnce(usize) -> f64) -> usize {
-    // 正規化周波数の指数で候補IDを引く。1007は2^-16のbiased exponent。
+fn band_index(increment: f64, tables: &[Table]) -> usize {
+    // 正規化周波数の指数から1オクターブ2帯域で候補を求める。1007は2^-16のbiased exponent。
     // 各オクターブ内の追加の境界は最大1個なので、実周波数で1回だけ補正する。
     let exponent = ((increment.to_bits() >> 52) & 0x7ff) as usize;
-    let bucket = exponent.saturating_sub(1007).min(data::BAND_IDS.len() - 1);
-    let candidate = usize::from(data::BAND_IDS[bucket]);
-    candidate.saturating_sub(usize::from(harmonic(candidate) * increment >= 0.5))
+    let bucket = exponent.saturating_sub(1007);
+    let candidate = tables
+        .len()
+        .saturating_sub(2 * bucket)
+        .min(tables.len() - 1);
+    candidate.saturating_sub(usize::from(tables[candidate].harmonic * increment >= 0.5))
 }
 
 /// 周波数・波形変更時に選ぶ読出し設定。OscillatorStateがユニゾンごとに保持する。
 #[derive(Clone, Copy)]
 pub(super) struct Selection {
     /// 周波数変更時に選ぶ倍音の多い帯域と、その隣の帯域。
-    hi: &'static Table,
-    lo: &'static Table,
+    pub(super) hi: &'static Table,
+    pub(super) lo: &'static Table,
     /// 直前の帯域（倍音の少ないテーブル）への混合率。
-    mix: f64,
+    pub(super) mix: f64,
     /// Nyquist直前で基音を0へ下げる倍率。他の帯域は1。
-    gain: f64,
+    pub(super) gain: f64,
 }
 
-impl Selection {
-    pub const EMPTY: Self = Self {
-        hi: &data::SAW[0],
-        lo: &data::SAW[0],
-        mix: 0.0,
-        gain: 0.0,
-    };
-
+impl Tables {
     /// 正規化周波数Hz/fsから帯域とクロスフェード係数を選ぶ。
     /// incrementは剰余を取る前の非負の周波数比。1以上は1で代用できる。
     #[inline(never)] // 帯域選択は入力変更時だけ行い、毎サンプルの入力比較へ展開しない。
-    pub fn new(wave: Waveform, increment: f64) -> Self {
-        let tables = tables(wave);
-        let index = band_index(increment, |i| tables[i].harmonic);
+    pub(super) fn select(&'static self, wave: Waveform, increment: f64) -> Selection {
+        let tables = self.bands(wave);
+        if wave == Waveform::Sine {
+            return Selection {
+                hi: &tables[0],
+                lo: &tables[0],
+                mix: 0.,
+                gain: 1.,
+            };
+        }
+        let index = band_index(increment, tables);
         let rich = &tables[index];
         // 最高倍音がNyquistを超える前に、最後の10%の区間で除去し終える。
         let mix = ((increment * rich.harmonic * 2.0 - 0.9) * 10.0).clamp(0.0, 1.0);
         let gain = if index == 0 { 1.0 - mix } else { 1.0 };
         let mix = if index == 0 { 0.0 } else { mix };
-        Self {
+        Selection {
             hi: rich,
             lo: &tables[index.saturating_sub(1)],
             mix,
             gain,
         }
     }
+}
 
+impl Selection {
     /// 同一時刻の2ユニゾンを並列に読む。各位相は有限の[0,1]。
     #[inline(always)]
     pub fn generate_pair_sample(a: &Self, b: &Self, wave: Waveform, phases: [f64; 2]) -> [f64; 2] {
@@ -189,6 +159,7 @@ impl Selection {
 
 #[cfg(test)]
 mod tests {
+    use super::super::generate::TABLES;
     use super::*;
 
     #[test]
@@ -196,18 +167,22 @@ mod tests {
     fn band_id_lookup_matches_binary_search() {
         for wave in [Waveform::Sawtooth, Waveform::Square, Waveform::Triangle] {
             let check = |increment| {
-                let reference = tables(wave)
+                let reference = TABLES
+                    .bands(wave)
                     .partition_point(|t| t.harmonic * increment < 0.5)
                     .saturating_sub(1);
                 assert!(
-                    std::ptr::eq(Selection::new(wave, increment).hi, &tables(wave)[reference]),
+                    std::ptr::eq(
+                        TABLES.select(wave, increment).hi,
+                        &TABLES.bands(wave)[reference]
+                    ),
                     "increment={increment:?}"
                 );
             };
             for increment in [-0.0, 0.0, f64::from_bits(1), f64::MIN_POSITIVE, f64::MAX] {
                 check(increment);
             }
-            for table in tables(wave) {
+            for table in TABLES.bands(wave) {
                 let boundary = 0.5 / table.harmonic;
                 for value in [boundary.next_down(), boundary, boundary.next_up()] {
                     check(value);
@@ -224,10 +199,10 @@ mod tests {
     #[test]
     fn paired_unison_matches_scalar_cells_and_crossfades() {
         for wave in [Waveform::Sawtooth, Waveform::Square, Waveform::Triangle] {
-            for table in tables(wave) {
+            for table in TABLES.bands(wave) {
                 for factor in [0.88, 0.91, 0.95, 0.999, 1.01] {
-                    let a = Selection::new(wave, factor * 0.5 / table.harmonic);
-                    let b = Selection::new(wave, factor * 0.5 / (table.harmonic * 1.013));
+                    let a = TABLES.select(wave, factor * 0.5 / table.harmonic);
+                    let b = TABLES.select(wave, factor * 0.5 / (table.harmonic * 1.013));
                     // 四分周期の境界と、長さが2の累乗のテーブルのセル内部を両方通す。
                     let steps = if cfg!(miri) { 4 } else { 1020 };
                     for n in 0..=steps {
@@ -249,14 +224,15 @@ mod tests {
 
     #[test]
     fn generated_table_positions_fit_fast_integer_conversion() {
-        assert_eq!(COEFFICIENTS.as_ptr() as usize % 32, 0);
         for wave in [Waveform::Sawtooth, Waveform::Square, Waveform::Triangle] {
             let end = if wave == Waveform::Sawtooth {
                 0.5
             } else {
                 0.25
             };
-            for table in tables(wave) {
+            for table in TABLES.bands(wave) {
+                assert_eq!(table.samples.as_ptr() as usize % 32, 0);
+                assert_eq!(table.samples.len(), (table.length * end) as usize + 1);
                 assert!((4.0..=131072.0).contains(&table.length));
                 assert_eq!(table.length.fract(), 0.0);
                 assert!(table.length * end <= 65536.0);

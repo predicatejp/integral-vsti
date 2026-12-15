@@ -43,7 +43,7 @@ mod tests {
         ] {
             for count in 1..=7 {
                 let raw = [0.1, -0.3, 0.5, -0.7, 0.9, -1.0, 1.0];
-                let gains = crate::oscillator::panning_gains(count, 1.0, 0.2);
+                let gains = crate::oscillator::Tables::shared().panning_gains(count, 1.0, 0.2);
                 let reference = process_sample(&raw[..count], &gains, gain(wave, count, 1.0));
                 for volume in [
                     0.0,

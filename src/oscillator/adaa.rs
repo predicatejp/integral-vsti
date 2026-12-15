@@ -4,64 +4,14 @@
 //! Periodic primitive tables and cancellation-safe divided differences for phase modulation.
 //! All phases in a difference use the same current band and unwrapped cycle coordinates.
 
-#[derive(Clone, Copy)]
-struct Table {
-    /// Intervals per cycle: 4096 stores a full cycle, larger tables a half cycle.
-    n: f64,
-    /// Highest retained harmonic.
-    h: f64,
-    /// Second-primitive coefficient offset (f64 elements).
-    offset: usize,
-    /// Twice the squared cell count, used by the second derivative.
-    scale: f64,
-}
-#[path = "adaa_data.rs"]
-mod tables;
-static SECOND: &[u8] = include_bytes!("f2.bin");
-#[derive(Clone, Copy)]
-pub(super) struct Bank {
-    /// Richer band selected from the unmodulated frequency.
-    hi: &'static Table,
-    /// Adjacent band used while removing the highest harmonics.
-    lo: &'static Table,
-    /// Crossfade toward the adjacent band.
-    mix: f64,
-    /// Fundamental fade immediately below Nyquist.
-    gain: f64,
-}
-impl Bank {
-    pub fn new(w: super::Waveform, inc: f64) -> Self {
-        let ts: &'static [Table] = match w {
-            super::Waveform::Sine => &tables::SINE,
-            super::Waveform::Triangle => &tables::TRIANGLE,
-            super::Waveform::Square => &tables::SQUARE,
-            _ => &tables::SAW,
-        };
-        let idx = if w == super::Waveform::Sine {
-            0
-        } else {
-            super::wavetable::band_index(inc, |i| ts[i].h)
-        };
-        let mix = if w == super::Waveform::Sine {
-            0.
-        } else {
-            ((inc * ts[idx].h * 2. - 0.9) * 10.).clamp(0., 1.)
-        };
-        Self {
-            hi: &ts[idx],
-            lo: &ts[idx.saturating_sub(1)],
-            mix: if idx == 0 { 0. } else { mix },
-            gain: if idx == 0 && w != super::Waveform::Sine {
-                1. - mix
-            } else {
-                1.
-            },
-        }
-    }
+use super::generate::Table;
+use super::wavetable::Selection;
+
+impl Selection {
     #[cfg(test)]
     pub fn read_sample(self, q: f64) -> f64 {
         self.blend(|t| {
-            if t.n == 4096. {
+            if t.length == 4096. {
                 t.raw::<false>(q)
             } else {
                 t.raw::<true>(q)
@@ -77,7 +27,7 @@ impl Bank {
                 v + (f(self.lo) - v) * self.mix
             }
     }
-    pub fn generate_sample(self, a: f64, b: f64, c: f64) -> f64 {
+    pub fn generate_modulated_sample(self, a: f64, b: f64, c: f64) -> f64 {
         let (mut x, mut y, mut z) = (a, b, c);
         if x > y {
             std::mem::swap(&mut x, &mut y)
@@ -89,7 +39,7 @@ impl Bank {
             std::mem::swap(&mut x, &mut y)
         }
         self.blend(|t| {
-            if t.n == 4096. {
+            if t.length == 4096. {
                 t.second::<false>(x, y, z)
             } else {
                 t.second::<true>(x, y, z)
@@ -99,11 +49,11 @@ impl Bank {
 }
 impl Table {
     #[inline]
-    fn loc<const FOLDED: bool>(self, q: f64) -> (usize, f64, f64) {
+    fn loc<const FOLDED: bool>(&self, q: f64) -> (usize, f64, f64) {
         // Large tables store the positive half cycle: F2 is odd and F1 is even.
         // Small tables retain a full cycle to avoid reflection in the common path.
         let phase = q - (q + if FOLDED { 0.5 } else { 0.0 }).floor();
-        let x = if FOLDED { phase.abs() } else { phase } * self.n;
+        let x = if FOLDED { phase.abs() } else { phase } * self.length;
         // SAFETY: Oscillator supplies finite, bounded modulated phases. Folding
         // gives |phase| <= 1/2 for large tables (n <= 131072), or phase <= 1
         // for full-cycle tables (n = 4096). Thus x is in [0,65536].
@@ -116,45 +66,43 @@ impl Table {
         )
     }
     #[inline]
-    fn coefficients(self, i: usize) -> [f64; 6] {
-        let at = (self.offset + 6 * i) * 8;
-        let bytes = &SECOND[at..at + 48];
-        std::array::from_fn(|k| f64::from_le_bytes(bytes[k * 8..k * 8 + 8].try_into().unwrap()))
+    fn coefficients(&self, i: usize) -> [f64; 6] {
+        self.primitive[i]
     }
-    fn p1<const FOLDED: bool>(self, q: f64) -> f64 {
+    fn p1<const FOLDED: bool>(&self, q: f64) -> f64 {
         let (i, t, _) = self.loc::<FOLDED>(q);
         let c = self.coefficients(i);
-        self.n * (c[1] + t * (2. * c[2] + t * (3. * c[3] + t * (4. * c[4] + t * 5. * c[5]))))
+        self.length * (c[1] + t * (2. * c[2] + t * (3. * c[3] + t * (4. * c[4] + t * 5. * c[5]))))
     }
-    fn p2<const FOLDED: bool>(self, q: f64) -> f64 {
+    fn p2<const FOLDED: bool>(&self, q: f64) -> f64 {
         let (i, t, sign) = self.loc::<FOLDED>(q);
         let c = self.coefficients(i);
         let value = c[0] + t * (c[1] + t * (c[2] + t * (c[3] + t * (c[4] + t * c[5]))));
         // Odd reflection changes only the sign bit, avoiding multiplication by +/-1.
         f64::from_bits(value.to_bits() ^ (sign.to_bits() & (1 << 63)))
     }
-    fn raw<const FOLDED: bool>(self, q: f64) -> f64 {
+    fn raw<const FOLDED: bool>(&self, q: f64) -> f64 {
         let (i, t, sign) = self.loc::<FOLDED>(q);
         let c = self.coefficients(i);
         sign * self.scale * (c[2] + t * (3. * c[3] + t * (6. * c[4] + t * 10. * c[5])))
     }
     // Keep the ordinary subtraction/division in the per-sample path inline.
     #[inline(always)]
-    fn sec<const FOLDED: bool>(self, a: f64, b: f64, ga: f64, gb: f64) -> f64 {
+    fn sec<const FOLDED: bool>(&self, a: f64, b: f64, ga: f64, gb: f64) -> f64 {
         let d = b - a;
-        if d * self.n < 0.0001 {
+        if d * self.length < 0.0001 {
             self.p1::<FOLDED>((a + b) * 0.5)
         } else {
             (gb - ga) / d
         }
     }
-    fn second<const FOLDED: bool>(self, a: f64, b: f64, c: f64) -> f64 {
+    fn second<const FOLDED: bool>(&self, a: f64, b: f64, c: f64) -> f64 {
         let span = c - a;
-        if span * self.n < 1. {
+        if span * self.length < 1. {
             let (i, x, sign) = self.loc::<FOLDED>(a);
             let direction = sign;
-            let y = x + (b - a) * self.n * direction;
-            let z = x + span * self.n * direction;
+            let y = x + (b - a) * self.length * direction;
+            let z = x + span * self.length * direction;
             if z <= 1.0 && (!FOLDED || z >= 0.0) {
                 let p = self.coefficients(i);
                 let e1 = x + y + z;
@@ -187,29 +135,25 @@ impl Table {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::oscillator::Waveform;
+    use crate::oscillator::{Waveform, generate::TABLES};
     use std::f64::consts::TAU;
 
     #[test]
     fn band_lookup_matches_binary_search_at_nyquist_boundaries() {
-        for (wave, tables) in [
-            (Waveform::Triangle, &tables::TRIANGLE),
-            (Waveform::Square, &tables::SQUARE),
-            (Waveform::Sawtooth, &tables::SAW),
-        ] {
+        for wave in [Waveform::Triangle, Waveform::Square, Waveform::Sawtooth] {
+            let tables = TABLES.bands(wave);
             let check = |inc| {
                 let index = tables
-                    .partition_point(|t| t.h * inc < 0.5)
+                    .partition_point(|t| t.harmonic * inc < 0.5)
                     .saturating_sub(1);
-                let bank = Bank::new(wave, inc);
+                let bank = TABLES.select(wave, inc);
                 assert!(std::ptr::eq(bank.hi, &tables[index]), "{wave:?} {inc:?}");
                 assert!(std::ptr::eq(bank.lo, &tables[index.saturating_sub(1)]));
             };
             check(0.0);
             check(1.0);
             for table in tables {
-                let boundary = 0.5 / table.h;
+                let boundary = 0.5 / table.harmonic;
                 check(boundary.next_down());
                 check(boundary);
                 check(boundary.next_up());
@@ -219,18 +163,21 @@ mod tests {
 
     #[test]
     fn all_primitive_tables_include_the_endpoint_cell() {
-        for table in tables::SINE
-            .iter()
-            .chain(&tables::TRIANGLE)
-            .chain(&tables::SQUARE)
-            .chain(&tables::SAW)
+        for table in [
+            Waveform::Sine,
+            Waveform::Triangle,
+            Waveform::Square,
+            Waveform::Sawtooth,
+        ]
+        .into_iter()
+        .flat_map(|wave| TABLES.bands(wave))
         {
-            let cells = if table.n == 4096. {
-                table.n
+            let cells = if table.length == 4096. {
+                table.length
             } else {
-                table.n * 0.5
+                table.length * 0.5
             } as usize;
-            assert!((table.offset + (cells + 1) * 6) * 8 <= SECOND.len());
+            assert_eq!(table.primitive.len(), cells + 1);
             for i in [0, cells / 2, cells] {
                 assert!(table.coefficients(i).iter().all(|value| value.is_finite()));
             }
@@ -239,7 +186,7 @@ mod tests {
 
     #[test]
     fn sine_divided_differences_match_analytic_primitives() {
-        let bank = Bank::new(Waveform::Sine, 0.02);
+        let bank = TABLES.select(Waveform::Sine, 0.02);
         for a in [-2.0, -0.271, 0.0, 0.125, 0.999999, 2.2] {
             for delta in [0.0_f64, 1e-12, 1e-8, 0.0002, 0.01, 0.2, 1.4] {
                 let b = a + delta;
@@ -257,7 +204,9 @@ mod tests {
                     [b, a, c],
                     [c, b, a],
                 ] {
-                    assert!((bank.generate_sample(q[0], q[1], q[2]) - expected).abs() < 1e-8);
+                    assert!(
+                        (bank.generate_modulated_sample(q[0], q[1], q[2]) - expected).abs() < 1e-8
+                    );
                 }
             }
         }
@@ -272,17 +221,19 @@ mod tests {
             Waveform::Sawtooth,
         ] {
             for inc in [0.00002, 0.002, 0.02, 0.12, 0.49, 0.5] {
-                let bank = Bank::new(wave, inc);
+                let bank = TABLES.select(wave, inc);
                 for i in 0..193 {
                     let phase = (i as f64 + 0.31) / 193.0;
                     let expected = if wave == Waveform::Sine {
                         (TAU * phase).sin()
                     } else {
-                        crate::oscillator::wavetable::Selection::new(wave, inc)
-                            .generate_sample(wave, phase)
+                        TABLES.select(wave, inc).generate_sample(wave, phase)
                     };
                     assert!((bank.read_sample(phase) - expected).abs() < 1e-6);
-                    assert!((bank.generate_sample(phase, phase, phase) - expected).abs() < 1e-6);
+                    assert!(
+                        (bank.generate_modulated_sample(phase, phase, phase) - expected).abs()
+                            < 1e-6
+                    );
                 }
             }
         }
@@ -297,7 +248,7 @@ mod tests {
             Waveform::Sawtooth,
         ] {
             for inc in [0.000001, 0.002, 0.49] {
-                let bank = Bank::new(wave, inc);
+                let bank = TABLES.select(wave, inc);
                 // Input modulation fits i32; phase/history can extend it by two cycles.
                 for origin in [
                     f64::from(i32::MIN) - 2.0,
@@ -308,7 +259,7 @@ mod tests {
                     for offset in [0.0, 0.5_f64.next_down(), 0.5, 0.5_f64.next_up(), 1.0] {
                         let phase = origin + offset;
                         let expected = bank.read_sample(phase - phase.floor());
-                        let actual = bank.generate_sample(phase, phase, phase);
+                        let actual = bank.generate_modulated_sample(phase, phase, phase);
                         assert!(actual.is_finite() && (actual - expected).abs() < 1e-6);
                     }
                 }
@@ -347,9 +298,8 @@ mod tests {
         ] {
             for harmonic in [1.0, 64.0, 16384.0] {
                 let inc = 0.1 / harmonic;
-                let bank = Bank::new(wave, inc);
-                let selection = (wave != Waveform::Sine)
-                    .then(|| crate::oscillator::wavetable::Selection::new(wave, inc));
+                let bank = TABLES.select(wave, inc);
+                let selection = (wave != Waveform::Sine).then(|| TABLES.select(wave, inc));
                 let raw = |q: f64| {
                     if wave == Waveform::Sine {
                         (TAU * q).sin()
@@ -361,7 +311,7 @@ mod tests {
                 let mut error = 0.0;
                 for fold in [-1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0] {
                     for width in [0.6, 1.5] {
-                        let span = width / bank.hi.n;
+                        let span = width / bank.hi.length;
                         let a = fold - span * 0.03;
                         let c = a + span;
                         for fraction in [0.0, 1e-8, 0.3, 1.0] {
@@ -369,7 +319,7 @@ mod tests {
                             let expected = 2.0
                                 * (integral(&raw, a, b, true) + integral(&raw, b, c, false))
                                 / span;
-                            let actual = bank.generate_sample(a, b, c);
+                            let actual = bank.generate_modulated_sample(a, b, c);
                             signal += expected * expected;
                             error += (actual - expected).powi(2);
                         }
