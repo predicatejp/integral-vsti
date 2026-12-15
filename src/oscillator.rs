@@ -494,7 +494,11 @@ impl Oscillator {
                 .enumerate()
             {
                 let hz = (input.frequency_hz * ratio).min(f64::MAX);
-                if !matches!(input.waveform, Waveform::Sine | Waveform::Noise) {
+                // 変調の切替もfrequencyの比較に含むため、次に読む帯域だけを準備する。
+                if input.phase_modulated {
+                    self.state.bank[k] =
+                        adaa::Bank::new(input.waveform, (hz / sample_rate).min(1.0));
+                } else if !matches!(input.waveform, Waveform::Sine | Waveform::Noise) {
                     self.state.bands[k] = wavetable::Selection::new(
                         input.waveform,
                         if hz < sample_rate {
@@ -503,10 +507,6 @@ impl Oscillator {
                             1.0
                         },
                     );
-                }
-                if input.phase_modulated {
-                    self.state.bank[k] =
-                        adaa::Bank::new(input.waveform, (hz / sample_rate).min(1.0));
                 }
                 // 通常音程では剰余を省く。高周波では除算のオーバーフローを防ぐ。
                 *increment = if hz < sample_rate {
@@ -1158,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn enabling_modulation_uses_the_current_frequency_band() {
+    fn switching_modulation_uses_the_current_frequency_band() {
         for wave in [
             Waveform::Sine,
             Waveform::Triangle,
@@ -1189,6 +1189,26 @@ mod tests {
                     });
                     let actual = oscillator.generate_sample(&input, rate);
                     assert_eq!(actual.values.map(f64::to_bits), expected.map(f64::to_bits));
+
+                    // 変調中に音程を変え、音程を保ったまま通常波形へ戻す。
+                    input.frequency_hz = 440.0;
+                    oscillator.generate_sample(&input, rate);
+                    input.phase_modulated = false;
+                    input.phase_modulation = 0.0;
+                    let phases = oscillator.state.phases;
+                    let actual = oscillator.generate_sample(&input, rate);
+                    let (mut signal, mut error) = (0.0, 0.0);
+                    for (k, phase) in phases.into_iter().enumerate() {
+                        let expected = if wave == Waveform::Sine {
+                            sine_sample(phase)
+                        } else {
+                            let inc = input.frequency_hz * input.frequency_ratio(k) / rate;
+                            wavetable::Selection::new(wave, inc).generate_sample(wave, phase)
+                        };
+                        signal += expected * expected;
+                        error += (actual.values[k] - expected).powi(2);
+                    }
+                    assert!(error <= signal * 1e-8, "{wave:?} {rate} {hz}");
                 }
             }
         }
