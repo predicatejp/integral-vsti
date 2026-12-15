@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix="integral-version-") as temporary:
     directory = Path(temporary)
     shutil.copy2(ROOT / "build.rs", directory / "build.rs")
     (directory / "Cargo.toml").write_text(
-        '[package]\nname="version-fixture"\nversion="1.2.3"\nedition="2024"\n'
+        '[package]\nname="version-fixture"\nedition="2024"\n'
     )
     (directory / ".gitignore").write_text("/target/\n")
     (directory / "src").mkdir()
@@ -58,7 +58,10 @@ with tempfile.TemporaryDirectory(prefix="integral-version-") as temporary:
                     cargo.info_path = Path(message["out_dir"]) / "build-info.json"
         version, display_version = [line for line in lines if not line.startswith("{")]
         assert display_version == (env.get("INTEGRAL_RELEASE_VERSION") or "dev")
-        assert metadata()["display_version"] == display_version
+        info = metadata()
+        assert info["version"] == version
+        assert info["display_version"] == display_version
+        assert info["official_release"] == bool(env.get("INTEGRAL_RELEASE_VERSION"))
         return version
 
     def metadata():
@@ -68,7 +71,6 @@ with tempfile.TemporaryDirectory(prefix="integral-version-") as temporary:
     assert metadata()["dirty"] is False
     assert cargo() == f"dev-{commit}"  # Cached build.
     assert cargo(dict(environment, INTEGRAL_RELEASE_VERSION="")) == f"dev-{commit}"
-    assert metadata()["official_release"] is False
     run(directory, "git", "commit", "--allow-empty", "-m", "New revision")
     commit = run(directory, "git", "rev-parse", "HEAD")
     assert cargo() == f"dev-{commit}"  # No source change; Git ref must invalidate cache.
@@ -85,13 +87,16 @@ with tempfile.TemporaryDirectory(prefix="integral-version-") as temporary:
 
     release_environment = dict(environment, INTEGRAL_RELEASE_VERSION="1.2.3")
     assert cargo(release_environment) == "1.2.3"
-    assert metadata()["official_release"] is True
     assert cargo(dict(environment, INTEGRAL_RELEASE_VERSION="v1.2.3")) == "1.2.3"
     assert cargo(release_environment) == "1.2.3"  # Only the displayed prefix changed.
+    # A different tag on the same commit must not require manifest or lockfile edits.
+    for version in ("1.2.4", "2.0.0-rc.1+build.007"):
+        assert cargo(dict(environment, INTEGRAL_RELEASE_VERSION=f"v{version}")) == version
     assert cargo() == f"dev-{commit}"  # Switching back must invalidate cache too.
-    assert "Release version must match" in cargo(
-        dict(environment, INTEGRAL_RELEASE_VERSION="1.2.4"), succeeds=False
-    )
+    for tag in ("v1.2", "v1.2.3.4", "v01.2.3", "v1.2.3-01", "v1.2.3+", "v1.2.3/foo"):
+        assert "Invalid release version" in cargo(
+            dict(environment, INTEGRAL_RELEASE_VERSION=tag), succeeds=False
+        )
     (directory / "src/main.rs").write_text(source + "// Local edit\n")
     assert cargo() == f"dev-{commit}"
     assert metadata()["dirty"] is True

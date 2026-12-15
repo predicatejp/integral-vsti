@@ -88,9 +88,9 @@ ActionsのRust CIでPRの先頭ブランチと`pr_number`を指定する。`PR t
 GitHub上での実行結果とローカルでの確認を区別して報告すること。
 テストとCIの実行時間は可能な限り短く保つこと。walltimeを合否条件にせず、ワークフロー独自の経過時間制限や`timeout-minutes`は設定しない。Miri・SDKによるABI検証・GUI検証・Validatorは通常PRのCIから除外し、必要な変更でローカル検証を明示的に実行する。通常PRではRustのテスト・静的解析・依存関係監査・カバレッジを実行する。MSRVとstableの全テストをLinux/Windowsのtestプロファイルで実行し、releaseプロファイルの検査はLinuxで行う。PR対象の検査と各検証ジョブは並列に開始し、すべての結果を集約してマージ条件を判定する。
 CI用ツールの固定バージョンは `scripts/ci-versions.sh` で更新し、MSRVは `Cargo.toml` の `rust-version` と一致させること。
-ホスト向けバージョンは開発版を `dev-<完全なコミットID>`、正式版をCargo.tomlのSemantic Versioningとする。GUIのロゴ右側には`INTEGRAL_RELEASE_VERSION`で指定された文字列をそのまま表示し、未指定・空文字の場合は`dev`を表示する。文字列は右揃えで描き、先頭をロゴの可視右端から6物理px空け、ベースラインをロゴの文字へ揃える。表示文字列もbuild-info.jsonの`display_version`へ保存する。
+Integralのバージョン番号は`Cargo.toml`に指定せず、リリースタグから取得する。ホスト向けバージョンは開発版を `dev-<完全なコミットID>`、正式版をタグ名の先頭の`v`を除いた値とする。GUIのロゴ右側には`INTEGRAL_RELEASE_VERSION`で指定された文字列をそのまま表示し、未指定・空文字の場合は`dev`を表示する。文字列は右揃えで描き、先頭をロゴの可視右端から6物理px空け、ベースラインをロゴの文字へ揃える。表示文字列もbuild-info.jsonの`display_version`へ保存する。
 配布バンドル生成は独立した`VST3 Build`（`.github/workflows/vst3.yml`）で行う。通常CIの起動・成功やPRのマージ条件へ連動させない。PRでは先頭ブランチとPR番号を指定し、先頭コミットをビルドして成果物名・ホスト向けバージョン・build-info.jsonのコミットを一致させること。
-最適化ビルドと正式リリースを区別し、正式版は `INTEGRAL_RELEASE_VERSION` へリリースタグ名を指定すること。先頭の`v`を除いた値とCargo.tomlのバージョンの一致、および作業ツリーに変更がないことを検証する。
+最適化ビルドと正式リリースを区別し、リリースタグでのビルド時だけ `INTEGRAL_RELEASE_VERSION` へタグ名を渡すこと。先頭の`v`を除いた値がSemantic Versioningに従うこと、および作業ツリーに変更がないことを検証する。
 バンドルZIPにはライセンス通知とビルド情報を含める。バージョン生成の変更時は `python3 tests/build-metadata.py` を実行すること。
 MiriやRustのカバレッジだけで、ホストとのABI互換性を検証済みとしないこと。
 
