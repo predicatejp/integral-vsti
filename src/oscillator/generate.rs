@@ -11,27 +11,27 @@ use std::sync::Once;
 mod spectrum;
 
 pub(super) const BANDS: usize = 27;
+pub(super) const MIN_PERIOD: usize = 4096;
 
-// floor(2^(k/2)), k=0..28 の重複する 1, 2 を除く。
-pub(super) const fn harmonic(i: usize) -> usize {
-    if i == 0 {
+/// 各帯域の最高倍音と1周期の区間数。通常波形と位相変調で同じ値を使う。
+pub(super) const fn band(i: usize) -> (usize, usize) {
+    // floor(2^(k/2)), k=0..28 の重複する 1, 2 を除く。
+    let harmonic = if i == 0 {
         1
     } else {
         (1usize << (i + 2)).isqrt()
-    }
-}
-
-pub(super) const fn length(h: usize) -> usize {
-    if h <= 512 { 4096 } else { 8 * h }
-}
-
-pub(super) const fn primitive_cells(n: usize) -> usize {
-    if n == 4096 { n + 1 } else { n / 2 + 1 }
+    };
+    let length = if 8 * harmonic < MIN_PERIOD {
+        MIN_PERIOD
+    } else {
+        8 * harmonic
+    };
+    (harmonic, length)
 }
 
 // 読出し側が定める最後の帯域の終端までを確保する。
 const RAW_BYTES: usize = super::wavetable::BYTES;
-const PM_CELLS: usize = super::adaa::CELLS;
+const PM_ELEMENTS: usize = super::adaa::ELEMENTS;
 
 // 先頭の通常波形を32バイト境界に置き、各セルがキャッシュラインをまたがないようにする。
 #[repr(C, align(32))]
@@ -39,7 +39,7 @@ pub(super) struct Data {
     pub samples: [u8; RAW_BYTES],
     pub sine: [f64; 1025],
     pub detune: [f64; 201],
-    pub primitive: [[f64; 6]; PM_CELLS],
+    pub primitive: [f64; PM_ELEMENTS],
 }
 
 // ゼロ初期化領域を使い、スタックへのコピーを避ける。モジュールの解放時に破棄される。
@@ -47,7 +47,7 @@ static mut DATA: Data = Data {
     sine: [0.; 1025],
     detune: [0.; 201],
     samples: [0; RAW_BYTES],
-    primitive: [[0.; 6]; PM_CELLS],
+    primitive: [0.; PM_ELEMENTS],
 };
 
 /// 生成完了後にだけ取得できる。サイズはゼロで、表の参照に同期処理を必要としない。
@@ -78,16 +78,15 @@ impl Data {
         self.sine = std::array::from_fn(|i| (FRAC_PI_2 * i as f64 / 1024.).sin());
         self.detune = std::array::from_fn(|i| 2.0_f64.powf((i as f64 - 100.) / 1200.));
         integrate(
-            &coefficients(Waveform::Sine, 1, 4096),
-            &mut self.primitive[..primitive_cells(4096)],
+            &coefficients(Waveform::Sine, 0),
+            &mut self.primitive[super::adaa::range(Waveform::Sine, 0)],
         );
         for wave in [Waveform::Sawtooth, Waveform::Square, Waveform::Triangle] {
             for i in 0..BANDS {
-                let h = harmonic(i);
-                let n = length(h);
-                let cubic = coefficients(wave, h, n);
+                let cubic = coefficients(wave, i);
                 let samples = super::wavetable::range(wave, i);
-                let (cells, _) = self.samples[samples].as_chunks_mut::<32>();
+                let (cells, remainder) = self.samples[samples].as_chunks_mut::<32>();
+                debug_assert!(remainder.is_empty());
                 for (cell, &c) in cells.iter_mut().zip(&cubic) {
                     cell.copy_from_slice(c.map(f64::to_le_bytes).as_flattened());
                 }
@@ -98,7 +97,8 @@ impl Data {
 }
 
 // 通常波形とADAAで同じ4点Lagrange補間を使う。正弦波以外は従来の丸めを維持する。
-fn coefficients(wave: Waveform, h: usize, n: usize) -> Vec<[f64; 4]> {
+fn coefficients(wave: Waveform, i: usize) -> Vec<[f64; 4]> {
+    let (h, n) = band(i);
     let round = |x: f64| {
         if wave == Waveform::Sine {
             x
@@ -146,7 +146,9 @@ impl Sum {
 }
 
 // 1周期の平均を引いてから区間ごとに2回積分し、周期境界での連続性を保つ。
-fn integrate(cubic: &[[f64; 4]], output: &mut [[f64; 6]]) {
+fn integrate(cubic: &[[f64; 4]], output: &mut [f64]) {
+    let (output, remainder) = output.as_chunks_mut::<6>();
+    debug_assert!(remainder.is_empty());
     let n = cubic.len();
     let step = 1. / n as f64;
     let mut area = Sum::default();
@@ -179,7 +181,7 @@ fn integrate(cubic: &[[f64; 4]], output: &mut [[f64; 6]]) {
         second.add(b + c + d + e + f);
         mean.add(a + b / 2. + c / 3. + d / 4. + e / 5. + f / 6.);
     }
-    if n == 4096 {
+    if n == MIN_PERIOD {
         for cell in &mut output[..n] {
             cell[0] -= mean.value * step;
         }

@@ -3,6 +3,8 @@
 
 //! 6段の正規化ラティスallpassと遅延フィードバックによるPhaser。
 
+use crate::filter::{MIN_SAMPLE_RATE, valid_sample_rate};
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PhaserParameters {
     /// 各allpass段の−90°周波数（100〜4000 Hz）。
@@ -54,7 +56,7 @@ impl Phaser {
             state: PhaserState {
                 stages: [[0.0; 2]; 6],
                 previous: [0.0; 2],
-                sample_rate: 44100.0,
+                sample_rate: MIN_SAMPLE_RATE,
                 parameters,
                 coefficient: [0.0; 2],
                 target: [0.0; 2],
@@ -70,7 +72,7 @@ impl Phaser {
         result
     }
     pub fn prepare(&mut self, sample_rate: f64) -> bool {
-        if !sample_rate.is_finite() || sample_rate < 44100.0 {
+        if !valid_sample_rate(sample_rate) {
             return false;
         }
         self.state.sample_rate = sample_rate;

@@ -3,7 +3,7 @@
 
 use crate::envelope::{DEFAULT_ENVELOPE, Envelope, EnvelopeParameters};
 use crate::filter::{Filter, FilterParameters, FilterType, MIN_SAMPLE_RATE};
-use crate::oscillator::{Oscillator, OscillatorInput, PanningGains, PhaseMode, Waveform};
+use crate::oscillator::{Oscillator, OscillatorInput, PanningGains, PhaseMode, Tables, Waveform};
 use crate::{parameters, volume};
 
 /// 全波形共通のvelocityが1のときの基準実効値（RMS）。
@@ -129,9 +129,14 @@ pub struct Voice {
     pub(super) state: VoiceState,
 }
 
+impl Default for Voice {
+    fn default() -> Self {
+        Self::new(Tables::shared(), &parameters::defaults())
+    }
+}
+
 impl Voice {
-    pub fn new() -> Self {
-        let values = parameters::defaults();
+    pub fn new(tables: Tables, defaults: &[f64; parameters::COUNT]) -> Self {
         let mut envelope = Envelope::new();
         envelope.set_input(&DEFAULT_ENVELOPE, MIN_SAMPLE_RATE, 0.0);
         let mut cutoff_envelope = Envelope::new();
@@ -149,7 +154,7 @@ impl Voice {
                     active: false,
                     note_generation: 0,
                 }; 3],
-                oscillators: std::array::from_fn(|_| Oscillator::new()),
+                oscillators: std::array::from_fn(|_| Oscillator::new(tables)),
                 oscillators_prepared: 0,
                 oscillator_volumes: [1.0, 0.0, 0.0],
                 oscillator_gains: [std::f64::consts::SQRT_2, 0.0, 0.0],
@@ -166,14 +171,15 @@ impl Voice {
                 sample_rate: MIN_SAMPLE_RATE,
                 amplitude: 0.0,
                 velocity: 0.0,
-                velocity_sensitivity: [values[130], values[131]],
+                velocity_sensitivity: [defaults[130], defaults[131]],
                 envelope_parameters: DEFAULT_ENVELOPE,
                 envelope,
                 note: None,
                 filter: Filter::new(),
-                filter_type: parameters::FILTER_TYPES[parameters::to_plain(9, values[9]) as usize],
-                cutoff_ratio: 2.0_f64.powf(parameters::to_plain(10, values[10]) / 1200.0),
-                resonance_q: parameters::to_plain(11, values[11]),
+                filter_type: parameters::FILTER_TYPES
+                    [parameters::to_plain(9, defaults[9]) as usize],
+                cutoff_ratio: 2.0_f64.powf(parameters::to_plain(10, defaults[10]) / 1200.0),
+                resonance_q: parameters::to_plain(11, defaults[11]),
                 cutoff_envelope_parameters: DEFAULT_ENVELOPE,
                 cutoff_envelope,
                 cutoff_amount_cents: 0.0,
@@ -917,7 +923,7 @@ mod tests {
         };
         let gains = [[0.0, 1.0]; 7]; // 右だけに残響を残す。
         let rate = 48_000.0;
-        let mut serial = Voice::new();
+        let mut serial = Voice::default();
         serial.set_parameters(Waveform::Sine, shape, 1, 0.0, PhaseMode::Keep);
         serial.set_oscillator(2, Waveform::Noise, 1.0, 0.0);
         // 音量停止の1サンプル後にカットオフのreleaseが終わる。
@@ -1014,7 +1020,7 @@ mod tests {
         for modulation in [0.0, 0.5] {
             for glide in [0.0, 1.0] {
                 let mut voices: [Voice; 3] = std::array::from_fn(|i| {
-                    let mut voice = Voice::new();
+                    let mut voice = Voice::default();
                     voice.set_parameters(
                         Waveform::Sawtooth,
                         DEFAULT_ENVELOPE,
@@ -1102,7 +1108,7 @@ mod tests {
     #[test]
     fn shared_cutoff_ratios_preserve_independent_voice_audio() {
         let mut voices: [Voice; 4] = std::array::from_fn(|i| {
-            let mut voice = Voice::new();
+            let mut voice = Voice::default();
             voice.set_filter(FilterType::LowPass2, 1200.0, 3.0);
             voice.set_cutoff_envelope(DEFAULT_ENVELOPE, 4800.0);
             assert!(voice.note_on(
@@ -1149,7 +1155,7 @@ mod tests {
     #[test]
     fn portamento_tracks_cents_retargets_and_starts_silent_notes_immediately() {
         for rate in [44100.0, 48000.0, 96000.0] {
-            let mut voice = Voice::new();
+            let mut voice = Voice::default();
             voice.set_parameters(
                 Waveform::Sine,
                 EnvelopeParameters {
@@ -1221,7 +1227,7 @@ mod tests {
     fn portamento_series_matches_samples_with_unison_modulation_and_filter() {
         for rate in [44100.0, 96000.0] {
             for modulation in [0.0, 0.5] {
-                let mut voice = Voice::new();
+                let mut voice = Voice::default();
                 voice.set_parameters(
                     Waveform::Sawtooth,
                     DEFAULT_ENVELOPE,
@@ -1285,8 +1291,8 @@ mod tests {
                     for filter in [0.0, 0.5, 1.0] {
                         for amount in [-2400.0, 2400.0] {
                             for depth in [0.0, 0.3] {
-                                let mut actual = Voice::new();
-                                let mut reference = Voice::new();
+                                let mut actual = Voice::default();
+                                let mut reference = Voice::default();
                                 let amp_gain = (1.0 - amp) + amp * f64::from(velocity);
                                 let cutoff_gain = (1.0 - filter) + filter * f64::from(velocity);
                                 for voice in [&mut actual, &mut reference] {
@@ -1358,7 +1364,7 @@ mod tests {
             channel: 0,
             pitch: 69,
         };
-        let mut voice = Voice::new();
+        let mut voice = Voice::default();
         voice.set_parameters(Waveform::Sine, shape, 1, 0.0, PhaseMode::Zero);
         voice.set_cutoff_envelope(shape, 2400.0);
         voice.note_on(note, 0.0, 0.0);
@@ -1393,7 +1399,7 @@ mod tests {
 
     #[test]
     fn invalid_series_rate_preserves_voice_state() {
-        let mut reference = Voice::new();
+        let mut reference = Voice::default();
         let note = Note {
             id: 1,
             channel: 0,
@@ -1438,7 +1444,7 @@ mod tests {
                     [1.5, 2.0],
                     [2.0, 2.0],
                 ] {
-                    let mut voice = Voice::new();
+                    let mut voice = Voice::default();
                     let shape = EnvelopeParameters {
                         attack_ms: 0.0,
                         hold_ms: 0.0,
@@ -1549,7 +1555,7 @@ mod tests {
     #[test]
     fn square_modulator_retains_amplitude_above_one() {
         for rate in [44100.0, 48000.0, 96000.0] {
-            let mut voice = Voice::new();
+            let mut voice = Voice::default();
             let shape = EnvelopeParameters {
                 attack_ms: 0.0,
                 hold_ms: 0.0,
@@ -1602,7 +1608,7 @@ mod tests {
     fn three_oscillators_share_envelope_and_phase_and_sum_before_filter() {
         for rate in [44100.0, 48000.0, 96000.0] {
             for tune in [-2400.0, 0.0, 2400.0] {
-                let mut voice = Voice::new();
+                let mut voice = Voice::default();
                 let shape = EnvelopeParameters {
                     attack_ms: 1.0,
                     hold_ms: 0.0,
@@ -1669,8 +1675,8 @@ mod tests {
 
     #[test]
     fn muted_oscillators_keep_phase_and_tune_changes_do_not_restart_it() {
-        let mut muted = Voice::new();
-        let mut reference = Voice::new();
+        let mut muted = Voice::default();
+        let mut reference = Voice::default();
         let shape = EnvelopeParameters {
             attack_ms: 0.0,
             hold_ms: 0.0,
@@ -1728,8 +1734,8 @@ mod tests {
 
     #[test]
     fn enabling_filter_uses_the_envelope_advanced_during_bypass() {
-        let mut bypassed = Voice::new();
-        let mut reference = Voice::new();
+        let mut bypassed = Voice::default();
+        let mut reference = Voice::default();
         let note = Note {
             id: 1,
             channel: 0,
@@ -1779,7 +1785,7 @@ mod tests {
         ];
         for kind in parameters::FILTER_TYPES {
             for amount in [-4800.0, 0.0, 4800.0] {
-                let mut voice = Voice::new();
+                let mut voice = Voice::default();
                 voice.state.envelope_parameters = EnvelopeParameters {
                     attack_ms: 0.0,
                     hold_ms: 0.0,
@@ -1789,7 +1795,7 @@ mod tests {
                 };
                 voice.set_filter(kind, -1200.0, 1.0);
                 voice.set_cutoff_envelope(shape, amount);
-                let mut oscillator = Oscillator::new();
+                let mut oscillator = Oscillator::default();
                 let mut filter = Filter::new();
                 for (n, level) in levels.into_iter().enumerate() {
                     let note = Note {
@@ -1841,7 +1847,7 @@ mod tests {
     fn cutoff_tracks_note_tuning_and_filters_after_unison() {
         for filter_type in parameters::FILTER_TYPES {
             for cents in [-2400.0, 1200.0, 9600.0] {
-                let mut voice = Voice::new();
+                let mut voice = Voice::default();
                 voice.set_parameters(
                     Waveform::Sawtooth,
                     EnvelopeParameters {
@@ -1867,7 +1873,7 @@ mod tests {
                 ));
                 let mut input = voice.state.oscillator_inputs[0];
                 input.active = true;
-                let mut oscillator = Oscillator::new();
+                let mut oscillator = Oscillator::default();
                 let mut reference = Filter::new();
                 let settings = FilterParameters {
                     cutoff_hz: 440.0 * 2.0_f64.powf(100.0 / 1200.0) * 2.0_f64.powf(cents / 1200.0),

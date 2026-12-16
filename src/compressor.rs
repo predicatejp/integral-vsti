@@ -3,6 +3,8 @@
 
 //! 左右の最大振幅を検出し、共通の減衰dBを平滑化するコンプレッサー。
 
+use crate::filter::{MIN_SAMPLE_RATE, valid_sample_rate};
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct CompressorParameters {
     /// 圧縮を開始するレベル（dBFS）。
@@ -45,7 +47,7 @@ pub struct Compressor {
 
 impl Compressor {
     pub fn new(parameters: CompressorParameters) -> Self {
-        let sample_rate = 44100.0;
+        let sample_rate = MIN_SAMPLE_RATE;
         Self {
             state: CompressorState {
                 parameters,
@@ -61,7 +63,7 @@ impl Compressor {
     }
 
     pub fn prepare(&mut self, sample_rate: f64) -> bool {
-        if !sample_rate.is_finite() || sample_rate < 44100.0 {
+        if !valid_sample_rate(sample_rate) {
             return false;
         }
         self.state.sample_rate = sample_rate;

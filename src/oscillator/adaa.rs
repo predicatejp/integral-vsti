@@ -5,7 +5,7 @@
 //! All phases in a difference use the same current band and unwrapped cycle coordinates.
 
 use super::Waveform;
-use super::generate::{BANDS, Tables, harmonic, length, primitive_cells};
+use super::generate::{BANDS, MIN_PERIOD, Tables, band};
 
 #[derive(Clone, Copy)]
 struct Table {
@@ -19,34 +19,39 @@ struct Table {
     scale: f64,
 }
 
-const fn bands(mut offset: usize) -> [Table; BANDS] {
-    let mut result = [Table {
-        offset: 0,
-        n: 0.,
-        h: 0.,
-        scale: 0.,
-    }; BANDS];
-    let mut i = 0;
-    while i < BANDS {
-        let h = harmonic(i);
-        let n = length(h);
-        result[i] = Table {
+impl Table {
+    const fn new(i: usize, offset: usize) -> Self {
+        let (h, n) = band(i);
+        Self {
             offset,
             n: n as f64,
             h: h as f64,
             scale: (2 * n * n) as f64,
-        };
-        offset = result[i].end();
+        }
+    }
+
+    const fn end(self) -> usize {
+        let n = self.n as usize;
+        let intervals = if n == MIN_PERIOD { n } else { n / 2 };
+        self.offset + 6 * (intervals + 1)
+    }
+}
+
+const fn bands(offset: usize) -> [Table; BANDS] {
+    let mut result = [Table::new(0, offset); BANDS];
+    let mut i = 1;
+    while i < BANDS {
+        result[i] = Table::new(i, result[i - 1].end());
         i += 1;
     }
     result
 }
 
-static SINE: [Table; 1] = [bands(0)[0]];
+static SINE: [Table; 1] = [Table::new(0, 0)];
 static TRIANGLE: [Table; BANDS] = bands(SINE[0].end());
 static SQUARE: [Table; BANDS] = bands(TRIANGLE[BANDS - 1].end());
 static SAW: [Table; BANDS] = bands(SQUARE[BANDS - 1].end());
-pub(super) const CELLS: usize = SAW[BANDS - 1].end() / 6;
+pub(super) const ELEMENTS: usize = SAW[BANDS - 1].end();
 
 fn tables(w: Waveform) -> &'static [Table] {
     match w {
@@ -59,7 +64,7 @@ fn tables(w: Waveform) -> &'static [Table] {
 
 pub(super) fn range(wave: Waveform, i: usize) -> std::ops::Range<usize> {
     let table = &tables(wave)[i];
-    table.offset / 6..table.end() / 6
+    table.offset..table.end()
 }
 
 #[derive(Clone, Copy)]
@@ -102,7 +107,7 @@ impl Bank {
     #[cfg(test)]
     pub fn read_sample(self, q: f64) -> f64 {
         self.blend(|t, ready| {
-            if t.n == 4096. {
+            if t.n == MIN_PERIOD as f64 {
                 t.raw::<false>(ready, q)
             } else {
                 t.raw::<true>(ready, q)
@@ -130,7 +135,7 @@ impl Bank {
             std::mem::swap(&mut x, &mut y)
         }
         self.blend(|t, ready| {
-            if t.n == 4096. {
+            if t.n == MIN_PERIOD as f64 {
                 t.second::<false>(ready, x, y, z)
             } else {
                 t.second::<true>(ready, x, y, z)
@@ -139,10 +144,6 @@ impl Bank {
     }
 }
 impl Table {
-    const fn end(self) -> usize {
-        self.offset + 6 * primitive_cells(self.n as usize)
-    }
-
     #[inline]
     fn loc<const FOLDED: bool>(self, q: f64) -> (usize, f64, f64) {
         // Large tables store the positive half cycle: F2 is odd and F1 is even.
@@ -163,9 +164,7 @@ impl Table {
     #[inline]
     fn coefficients(self, ready: Tables, i: usize) -> [f64; 6] {
         let at = self.offset + 6 * i;
-        ready.data().primitive.as_flattened()[at..at + 6]
-            .try_into()
-            .unwrap()
+        ready.data().primitive[at..at + 6].try_into().unwrap()
     }
     fn p1<const FOLDED: bool>(self, ready: Tables, q: f64) -> f64 {
         let (i, t, _) = self.loc::<FOLDED>(q);
@@ -272,10 +271,7 @@ mod tests {
             } else {
                 table.n * 0.5
             } as usize;
-            assert!(
-                (table.offset + (cells + 1) * 6)
-                    <= Tables::shared().data().primitive.as_flattened().len()
-            );
+            assert!((table.offset + (cells + 1) * 6) <= Tables::shared().data().primitive.len());
             for i in [0, cells / 2, cells] {
                 assert!(
                     table

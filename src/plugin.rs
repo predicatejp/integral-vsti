@@ -153,6 +153,7 @@ pub unsafe fn create(iid: &Tuid, out: *mut This) -> TResult {
     }
     let synth = Synthesizer::new();
     let latency = synth.latency_samples() as u32;
+    let initial = synth.parameters();
     let plugin = Box::new(Plugin {
         component: Interface {
             vtable: ptr::from_ref(&COMPONENT).cast(),
@@ -185,8 +186,8 @@ pub unsafe fn create(iid: &Tuid, out: *mut This) -> TResult {
         processing: AtomicBool::new(false),
         output_active: AtomicBool::new(false),
         event_active: AtomicBool::new(false),
-        processor_parameters: SharedParameters::new(),
-        controller_parameters: Arc::new(SharedParameters::new()),
+        processor_parameters: SharedParameters::new(&initial),
+        controller_parameters: Arc::new(SharedParameters::new(&initial)),
         active_voices: Arc::new(AtomicU32::new(0)),
         output_peak: Arc::new(AtomicU32::new(0)),
         reset_requested: Arc::new(AtomicBool::new(false)),
@@ -534,7 +535,7 @@ unsafe extern "system" fn parameter_info(_: This, index: i32, out: *mut Paramete
             } else {
                 (choices.len() - 1) as i32
             },
-            default_normalized_value: parameters::defaults()[i],
+            default_normalized_value: parameters::default_normalized(i),
             unit_id: 0,
             flags: if !choices.is_empty() { 1 | (1 << 3) } else { 1 },
         });
@@ -851,8 +852,7 @@ unsafe extern "system" fn setup_processing(this: This, setup: *const ProcessSetu
     if !(0..=2).contains(&setup.process_mode)
         || !matches!(setup.symbolic_sample_size, SAMPLE32 | SAMPLE64)
         || setup.max_samples_per_block <= 0
-        || !setup.sample_rate.is_finite()
-        || setup.sample_rate < crate::filter::MIN_SAMPLE_RATE
+        || !crate::filter::valid_sample_rate(setup.sample_rate)
     {
         return INVALID_ARGUMENT;
     }
@@ -1261,8 +1261,31 @@ fn apply_parameters(
 }
 
 #[cfg(test)]
-mod meter_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn parameter_defaults_match_the_initial_processor_and_controller_state() {
+        // SAFETY: 所有するインスタンスを単一スレッドで操作し、成功した出力だけを読む。
+        unsafe {
+            let mut controller = ptr::null_mut();
+            assert_eq!(create(&CONTROLLER_IID, &mut controller), OK);
+            assert_eq!(initialize(controller, controller), OK);
+            let plugin = instance(controller);
+            let initial = (*plugin.synth.get()).parameters();
+            assert_eq!(plugin.processor_parameters.snapshot(), initial);
+            assert_eq!(plugin.controller_parameters.snapshot(), initial);
+            for (i, value) in initial.into_iter().enumerate() {
+                let mut info = std::mem::MaybeUninit::uninit();
+                assert_eq!(parameter_info(controller, i as i32, info.as_mut_ptr()), OK);
+                let info = info.assume_init();
+                assert_eq!(info.id, IDS[i]);
+                assert_eq!(info.default_normalized_value, value, "{}", NAMES[i]);
+            }
+            assert_eq!(terminate(controller), OK);
+            assert_eq!(release(controller), 0);
+        }
+    }
 
     #[test]
     fn output_peak_matches_master_output_and_holds_until_consumed() {
