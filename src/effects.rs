@@ -3,13 +3,13 @@
 
 //! Voice合成後、EQ前に置く3つの独立した直列エフェクタ。
 
-use crate::chorus::{Chorus, ChorusParameters};
-use crate::compressor::{Compressor, CompressorParameters};
-use crate::delay::{Delay, DelayParameters};
+use crate::chorus::Chorus;
+use crate::compressor::Compressor;
+use crate::delay::{DEFAULT_TEMPO, Delay};
 use crate::distortion::{ClipperType, Distortion, DistortionParameters};
 use crate::parameters::{self, EFFECT_SLOTS};
-use crate::phaser::{Phaser, PhaserParameters};
-use crate::reverb::{Reverb, ReverbParameters};
+use crate::phaser::Phaser;
+use crate::reverb::Reverb;
 
 /// 各Distortionの1サンプル遅延を含む、系列全体の固定遅延。
 pub const LATENCY: usize = 3 * crate::distortion::LATENCY;
@@ -58,25 +58,19 @@ struct Effect {
 }
 
 impl Effect {
-    fn new(
-        parameters: DistortionParameters,
-        delay_parameters: DelayParameters,
-        reverb_parameters: ReverbParameters,
-        chorus_parameters: ChorusParameters,
-        phaser_parameters: PhaserParameters,
-        compressor_parameters: CompressorParameters,
-    ) -> Self {
+    fn new(defaults: &[f64; parameters::COUNT], slot: usize) -> Self {
+        let distortion = parameters::distortion(defaults, slot);
         Self {
             state: EffectState {
                 kind: EffectType::Off,
-                delay: Delay::new(delay_parameters),
-                reverb: Reverb::new(reverb_parameters),
-                chorus: Chorus::new(chorus_parameters),
-                phaser: Phaser::new(phaser_parameters),
-                compressor: Compressor::new(compressor_parameters),
-                parameters,
+                delay: Delay::new(parameters::delay(defaults, slot)),
+                reverb: Reverb::new(parameters::reverb(defaults, slot)),
+                chorus: Chorus::new(parameters::chorus(defaults, slot)),
+                phaser: Phaser::new(parameters::phaser(defaults, slot)),
+                compressor: Compressor::new(parameters::compressor(defaults, slot)),
+                parameters: distortion,
                 distortion: Distortion::new(),
-                processing: parameters.clipper,
+                processing: distortion.clipper,
                 transition: 0,
                 started: false,
                 previous_dry: [0.0; 2],
@@ -319,22 +313,12 @@ pub struct Effects {
 }
 
 impl Effects {
-    pub fn new() -> Self {
-        let values = parameters::defaults();
+    pub fn new(defaults: &[f64; parameters::COUNT]) -> Self {
         Self {
             state: EffectsState {
-                slots: std::array::from_fn(|slot| {
-                    Effect::new(
-                        parameters::distortion(&values, slot),
-                        parameters::delay(&values, slot),
-                        parameters::reverb(&values, slot),
-                        parameters::chorus(&values, slot),
-                        parameters::phaser(&values, slot),
-                        parameters::compressor(&values, slot),
-                    )
-                }),
+                slots: std::array::from_fn(|slot| Effect::new(defaults, slot)),
                 padding: LATENCY,
-                tempo: 120.0,
+                tempo: DEFAULT_TEMPO,
                 delay: [[0.0; 2]; LATENCY],
             },
         }
@@ -499,7 +483,8 @@ mod tests {
     use super::*;
 
     fn configured(mask: usize) -> ([f64; parameters::COUNT], Effects) {
-        let mut values = parameters::defaults();
+        let defaults = parameters::defaults();
+        let mut values = defaults;
         for (slot, [kind, clipper, gain, mix, ..]) in EFFECT_SLOTS.into_iter().enumerate() {
             values[kind] = if mask & (1 << slot) != 0 {
                 parameters::to_normalized(kind, 4.0)
@@ -510,10 +495,10 @@ mod tests {
             values[gain] = parameters::to_normalized(gain, 6.0 + slot as f64 * 9.0);
             values[mix] = 0.3 + slot as f64 * 0.2;
         }
-        let mut effects = Effects::new();
+        let mut effects = Effects::new(&defaults);
         effects.set_parameters(
             &values,
-            &parameters::ParameterChanges::new(&values, &parameters::defaults()),
+            &parameters::ParameterChanges::new(&values, &defaults),
         );
         (values, effects)
     }
@@ -667,22 +652,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn phaser_automation_matches_sample_and_block_paths() {
+    fn check_automation(kind: f64, controls: std::ops::Range<usize>) {
         let mut p = parameters::defaults();
-        let mut scalar = Effects::new();
+        let mut scalar = Effects::new(&p);
         assert!(scalar.prepare(96000.0, &p));
         let mut blocks = scalar.clone();
         for step in 0..40 {
             let previous = p;
             for (slot, indices) in EFFECT_SLOTS.iter().enumerate() {
-                p[indices[0]] = parameters::to_normalized(indices[0], 5.0);
-                for (j, &i) in indices[18..23].iter().enumerate() {
+                p[indices[0]] = parameters::to_normalized(indices[0], kind);
+                for (j, &i) in indices[controls.clone()].iter().enumerate() {
                     p[i] = ((step + j + slot) % 11) as f64 / 10.0;
                 }
             }
-            scalar.set_parameters(&p, &parameters::ParameterChanges::new(&p, &previous));
-            blocks.set_parameters(&p, &parameters::ParameterChanges::new(&p, &previous));
+            let changes = parameters::ParameterChanges::new(&p, &previous);
+            scalar.set_parameters(&p, &changes);
+            blocks.set_parameters(&p, &changes);
             let len = [0, 1, 17, 63, 64, 65, 257][step % 7];
             let mut samples: Vec<_> = (0..len)
                 .map(|n| [(n as f64 * 0.2).sin(), (n as f64 * 0.07).cos()])
@@ -697,8 +682,19 @@ mod tests {
     }
 
     #[test]
+    fn phaser_automation_matches_sample_and_block_paths() {
+        check_automation(5.0, 18..23);
+    }
+
+    #[test]
+    fn compressor_automation_matches_sample_and_block_paths() {
+        check_automation(2.0, 23..30);
+    }
+
+    #[test]
     fn compressors_have_independent_history_and_follow_slot_order() {
-        let mut values = parameters::defaults();
+        let defaults = parameters::defaults();
+        let mut values = defaults;
         for (slot, indices) in EFFECT_SLOTS.iter().enumerate() {
             values[indices[0]] = parameters::to_normalized(indices[0], 2.0);
             for (&index, plain) in indices[23..].iter().zip([
@@ -713,11 +709,11 @@ mod tests {
                 values[index] = parameters::to_normalized(index, plain);
             }
         }
-        let mut effects = Effects::new();
+        let mut effects = Effects::new(&defaults);
         assert!(effects.prepare(48000.0, &values));
         effects.set_parameters(
             &values,
-            &parameters::ParameterChanges::new(&values, &parameters::defaults()),
+            &parameters::ParameterChanges::new(&values, &defaults),
         );
         let mut reference: [Compressor; 3] = std::array::from_fn(|slot| {
             let mut c = Compressor::new(parameters::compressor(&values, slot));
@@ -744,44 +740,13 @@ mod tests {
     }
 
     #[test]
-    fn compressor_automation_matches_sample_and_block_paths() {
-        let mut p = parameters::defaults();
-        let mut scalar = Effects::new();
-        assert!(scalar.prepare(96000.0, &p));
-        let mut blocks = scalar.clone();
-        for step in 0..40 {
-            let previous = p;
-            for (slot, indices) in EFFECT_SLOTS.iter().enumerate() {
-                p[indices[0]] = parameters::to_normalized(indices[0], 2.0);
-                for (j, &i) in indices[23..].iter().enumerate() {
-                    p[i] = ((step + j + slot) % 11) as f64 / 10.0;
-                }
-            }
-            scalar.set_parameters(&p, &parameters::ParameterChanges::new(&p, &previous));
-            blocks.set_parameters(&p, &parameters::ParameterChanges::new(&p, &previous));
-            let len = [0, 1, 17, 63, 64, 65, 257][step % 7];
-            let mut samples: Vec<_> = (0..len)
-                .map(|n| [(n as f64 * 0.2).sin(), (n as f64 * 0.07).cos()])
-                .collect();
-            let expected: Vec<_> = samples.iter().map(|&x| scalar.process_sample(x)).collect();
-            blocks.process_samples(&mut samples);
-            assert_eq!(samples, expected);
-            assert!(samples.iter().flatten().all(|x| x.is_finite()));
-        }
-        blocks.reset();
-        assert_eq!(blocks.process_sample([0.0; 2]), [0.0; 2]);
-    }
-
-    #[test]
     fn swapping_adjacent_settings_changes_the_processing_order() {
         let (mut p, mut original) = configured(3);
         let previous = p;
         parameters::swap_effects(&mut p, 0);
-        let mut reversed = Effects::new();
-        reversed.set_parameters(
-            &p,
-            &parameters::ParameterChanges::new(&p, &parameters::defaults()),
-        );
+        let defaults = parameters::defaults();
+        let mut reversed = Effects::new(&defaults);
+        reversed.set_parameters(&p, &parameters::ParameterChanges::new(&p, &defaults));
         let mut difference = 0.0;
         for n in 0..200 {
             let input = [(n as f64 * 0.1).sin(); 2];
@@ -800,15 +765,7 @@ mod tests {
             gain: 4.0,
             mix: 0.0,
         };
-        let delay_parameters = parameters::delay(&parameters::defaults(), 0);
-        let mut effect = Effect::new(
-            p,
-            delay_parameters,
-            parameters::reverb(&parameters::defaults(), 0),
-            parameters::chorus(&parameters::defaults(), 0),
-            parameters::phaser(&parameters::defaults(), 0),
-            parameters::compressor(&parameters::defaults(), 0),
-        );
+        let mut effect = Effect::new(&parameters::defaults(), 0);
         effect.set_parameters(EffectType::Distortion, p);
         let mut dry = [0.0; 2];
         for clipper in [ClipperType::Soft, ClipperType::Hard, ClipperType::None] {

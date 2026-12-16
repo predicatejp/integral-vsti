@@ -3,6 +3,8 @@
 
 //! 左右連動のsample-peak limiter。5 msの先読みと矩形平均を使う。
 
+use crate::filter::{MIN_SAMPLE_RATE, valid_sample_rate};
+
 pub const LOOKAHEAD_MS: f64 = 5.0;
 
 /// 包絡の下降時定数。操作パラメーターへは公開しない。
@@ -47,7 +49,7 @@ pub struct Limiter {
 
 impl Limiter {
     pub fn new() -> Self {
-        let size = (44100.0 * LOOKAHEAD_MS / 1000.0).ceil() as usize;
+        let size = (MIN_SAMPLE_RATE * LOOKAHEAD_MS / 1000.0).ceil() as usize;
         let mut result = Self {
             state: LimiterState {
                 enabled: false,
@@ -63,7 +65,7 @@ impl Limiter {
                 release_mean: 0.0,
             },
         };
-        result.update_release(44100.0);
+        result.update_release(MIN_SAMPLE_RATE);
         result
     }
 
@@ -71,7 +73,7 @@ impl Limiter {
     pub fn prepare(&mut self, sample_rate: f64) -> bool {
         let size = (sample_rate * LOOKAHEAD_MS / 1000.0).ceil();
         // 遅延履歴の資源上限。入力レートの検証と、サイズ変換前の上限確認を兼ねる。
-        if !sample_rate.is_finite() || sample_rate < 44100.0 || size > 65536.0 {
+        if !valid_sample_rate(sample_rate) || size > 65536.0 {
             return false;
         }
         let size = size as usize;

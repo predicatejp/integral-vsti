@@ -3,6 +3,11 @@
 
 //! テンポ同期のステレオDelay。音価・テンポ変更は50 msのクロスフェード。
 
+use crate::filter::{MIN_SAMPLE_RATE, valid_sample_rate};
+
+/// ホストが有効なテンポを通知するまでのBPM。
+pub const DEFAULT_TEMPO: f64 = 120.0;
+
 pub const DIVISIONS: [f64; 14] = [
     0.125,
     1.0 / 6.0,
@@ -77,8 +82,8 @@ impl Delay {
                 buffer: Vec::new(),
                 write: 0,
                 valid: 0,
-                sample_rate: 44100.0,
-                tempo: 120.0,
+                sample_rate: MIN_SAMPLE_RATE,
+                tempo: DEFAULT_TEMPO,
                 parameters,
                 from: 11025.0,
                 to: 11025.0,
@@ -96,7 +101,7 @@ impl Delay {
     /// 音声処理開始前だけ呼ぶ。1スロットのリングの資源上限は64 MiB。
     pub fn prepare(&mut self, sample_rate: f64) -> bool {
         let required = (sample_rate * 8.0).ceil() + 2.0;
-        if !sample_rate.is_finite() || sample_rate < 44100.0 || required > (1 << 22) as f64 {
+        if !valid_sample_rate(sample_rate) || required > (1 << 22) as f64 {
             return false;
         }
         let size = (required as usize).next_power_of_two();

@@ -190,7 +190,7 @@ fn main() {
     for waveform in parameters::WAVEFORMS {
         for (unison, detune) in [(1, 0.0), (4, 30.0), (7, 30.0), (7, 0.0)] {
             let input = input(waveform, unison, detune);
-            let mut oscillator = Oscillator::new();
+            let mut oscillator = Oscillator::default();
             for _ in 0..rate as usize {
                 oscillator.generate_sample(&input, rate);
             }
@@ -202,7 +202,7 @@ fn main() {
             );
         }
     }
-    let mut modulated = Oscillator::new();
+    let mut modulated = Oscillator::default();
     let mut modulated_input = input(Waveform::Sine, 7, 30.0);
     measure(
         "oscillator/Sine/u7/detune-changing",
@@ -214,7 +214,7 @@ fn main() {
         },
     );
     // 乱数列を使うため、反復ごとに音声の一致を検査する標準ケースから分ける。
-    let mut noise = Oscillator::new();
+    let mut noise = Oscillator::default();
     let mut noise_input = input(Waveform::Noise, 7, 30.0);
     noise_input.phase_modulated = true;
     measure(
@@ -228,7 +228,7 @@ fn main() {
             noise.generate_sample(black_box(&noise_input), black_box(rate))
         },
     );
-    let mut idle = Oscillator::new();
+    let mut idle = Oscillator::default();
     let mut idle_input = input(Waveform::Sine, 7, 30.0);
     idle_input.active = false;
     idle_input.note_generation = 0;
@@ -299,7 +299,7 @@ fn main() {
     }
     for unison in [1, 7] {
         for kind in [FilterType::None, FilterType::LowPass1, FilterType::LowPass2] {
-            let mut voice = Voice::new();
+            let mut voice = Voice::default();
             voice.set_parameters(
                 Waveform::Sawtooth,
                 DEFAULT_ENVELOPE,

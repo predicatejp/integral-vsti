@@ -3,6 +3,8 @@
 
 //! 左右1tapの可変遅延。ChorusとFlangerを時間・変調幅・帰還の設定で連続的に扱う。
 
+use crate::filter::{MIN_SAMPLE_RATE, valid_sample_rate};
+
 /// コントローラーで検証した定常設定。時間はms、RateはHz、Mixは0〜1。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChorusParameters {
@@ -74,7 +76,7 @@ impl Chorus {
     /// setup専用。最大Time+Depthの履歴を確保し、失敗時は以前の状態を保つ。
     pub fn prepare(&mut self, sample_rate: f64) -> bool {
         let required = (sample_rate * 0.050).ceil() + 2.0;
-        if !sample_rate.is_finite() || sample_rate < 44100.0 || required > Self::MAX_FRAMES as f64 {
+        if !valid_sample_rate(sample_rate) || required > Self::MAX_FRAMES as f64 {
             return false;
         }
         if self.prepared_for(sample_rate) {
@@ -100,7 +102,7 @@ impl Chorus {
     }
 
     pub fn prepared_for(&self, sample_rate: f64) -> bool {
-        self.state.sample_rate == sample_rate && sample_rate >= 44100.0
+        self.state.sample_rate == sample_rate && sample_rate >= MIN_SAMPLE_RATE
     }
 
     pub fn set_parameters(&mut self, parameters: ChorusParameters) {
@@ -162,7 +164,7 @@ impl Chorus {
 
     pub fn process_sample(&mut self, input: [f64; 2]) -> [f64; 2] {
         debug_assert!(
-            self.state.sample_rate >= 44100.0,
+            self.state.sample_rate >= MIN_SAMPLE_RATE,
             "prepare before processing"
         );
         let state = &mut self.state;

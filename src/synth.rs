@@ -4,6 +4,7 @@
 use crate::effects::Effects;
 use crate::envelope::DEFAULT_ENVELOPE;
 use crate::eq::Eq;
+use crate::filter::{MIN_SAMPLE_RATE, valid_sample_rate};
 use crate::limiter::Limiter;
 use crate::oscillator::{PanningGains, Tables};
 use crate::parameters;
@@ -53,30 +54,31 @@ pub struct Synthesizer {
 
 impl Synthesizer {
     pub fn new() -> Self {
+        let tables = Tables::shared();
+        let defaults = parameters::defaults();
         Self {
             state: Box::new(SynthesizerState {
-                tables: Tables::shared(),
-                voices: std::array::from_fn(|_| Voice::new()),
+                tables,
+                voices: std::array::from_fn(|_| Voice::new(tables, &defaults)),
                 next_oscillator_id: 0,
                 polyphony: 1,
                 used_voices: 0,
-                sample_rate: 44100.0,
-                parameters: parameters::defaults(),
+                sample_rate: MIN_SAMPLE_RATE,
+                parameters: defaults,
                 pitch_bend: 0.5,
                 master_gain: 1.0,
                 panning_gains: [[1.0; 2]; 7],
                 mono_gains: [1.0; 2],
                 unused_pending: false,
-                effects: Effects::new(),
-                eq: Eq::new(44100.0, parameters::eq(&parameters::defaults())),
+                effects: Effects::new(&defaults),
+                eq: Eq::new(MIN_SAMPLE_RATE, parameters::eq(&defaults)),
                 limiter: Limiter::new(),
             }),
         }
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: f64) -> bool {
-        if sample_rate.is_finite()
-            && sample_rate >= crate::filter::MIN_SAMPLE_RATE
+        if valid_sample_rate(sample_rate)
             && (!self
                 .state
                 .effects
@@ -1305,7 +1307,7 @@ mod tests {
                     // 設定を配送した後に使用枠を増やす。
                     values[8] = parameters::to_normalized(8, f64::from(count));
                     synth.set_parameters(&values);
-                    let mut reference = Voice::new();
+                    let mut reference = Voice::default();
                     reference.set_parameters(
                         parameters::from_normalized(values[0]).unwrap(),
                         parameters::envelope(&values, 1),

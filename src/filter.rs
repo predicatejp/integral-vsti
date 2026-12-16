@@ -4,8 +4,14 @@
 //! TPT SVFの3出力と、その外側での出力選択・直列接続。
 //! 数式の参考: <https://www.cytomic.com/files/dsp/SvfLinearTrapOptimised2.pdf>
 
-/// VST3処理設定とフィルタで受理するサンプルレートの下限（Hz）。
+/// VST3処理設定と音源各部で共通のサンプルレート下限（Hz）。
 pub const MIN_SAMPLE_RATE: f64 = 44_100.0;
+
+/// 処理設定時の共通条件。必要な履歴バッファの上限は各エフェクトで検査する。
+#[inline]
+pub fn valid_sample_rate(sample_rate: f64) -> bool {
+    sample_rate.is_finite() && sample_rate >= MIN_SAMPLE_RATE
+}
 
 /// SVFの外側で選ぶ応答と直列段数。各段に同じカットオフ・Qを適用する。
 #[derive(Clone, Copy, Debug)]
@@ -298,6 +304,7 @@ impl StereoSvfStage {
 }
 
 fn valid_settings(parameters: &FilterParameters, sample_rate: f64) -> bool {
+    // 音声処理中は短絡せず、フィルタ設定・有限性・下限の順で判定する。
     parameters.is_valid() & sample_rate.is_finite() & (sample_rate >= MIN_SAMPLE_RATE)
 }
 

@@ -210,9 +210,14 @@ pub struct Oscillator {
     state: OscillatorState,
 }
 
+impl Default for Oscillator {
+    fn default() -> Self {
+        Self::new(Tables::shared())
+    }
+}
+
 impl Oscillator {
-    pub fn new() -> Self {
-        let tables = Tables::shared();
+    pub fn new(tables: Tables) -> Self {
         Self {
             state: OscillatorState {
                 tables,
@@ -559,8 +564,8 @@ mod tests {
 
     #[test]
     fn oscillators_share_tables_across_threads() {
-        let other = std::thread::spawn(|| Oscillator::new().state.tables.data());
-        let local = Oscillator::new();
+        let other = std::thread::spawn(|| Oscillator::default().state.tables.data());
+        let local = Oscillator::default();
         assert!(std::ptr::eq(
             local.state.tables.data(),
             other.join().unwrap()
@@ -576,7 +581,7 @@ mod tests {
             Waveform::Sawtooth,
             Waveform::Noise,
         ] {
-            let mut reference = Oscillator::new();
+            let mut reference = Oscillator::default();
             reference.state.phases = [1.0; 7];
             let mut single = reference.clone();
             let mut input = OscillatorInput {
@@ -626,7 +631,7 @@ mod tests {
                         frequency_hz,
                         ..test_input()
                     };
-                    let mut oscillator = Oscillator::new();
+                    let mut oscillator = Oscillator::default();
                     for _ in 0..257 {
                         let phase = oscillator.state.phases[0];
                         let actual = oscillator.generate_sample(&input, rate).values[0];
@@ -663,7 +668,7 @@ mod tests {
                     }
                 }
             }
-            let mut oscillator = Oscillator::new();
+            let mut oscillator = Oscillator::default();
             for frequency_hz in [24000.0, 48000.0, 96000.0, f64::MAX] {
                 let input = OscillatorInput {
                     waveform: wave,
@@ -683,7 +688,7 @@ mod tests {
         for wave in BANDLIMITED {
             for harmonic in [2, 4, 8, 16, 32, 64, 128] {
                 for reverse in [false, true] {
-                    let mut oscillator = Oscillator::new();
+                    let mut oscillator = Oscillator::default();
                     let mut phase = 0.137;
                     oscillator.state.phases[0] = phase;
                     for n in 0..129 {
@@ -706,8 +711,8 @@ mod tests {
 
     #[test]
     fn unison_selects_each_band_after_detune_and_refreshes_on_input_changes() {
-        let mut combined = Oscillator::new();
-        let mut singles: [Oscillator; 7] = std::array::from_fn(|_| Oscillator::new());
+        let mut combined = Oscillator::default();
+        let mut singles: [Oscillator; 7] = std::array::from_fn(|_| Oscillator::default());
         for n in 0..96 {
             let input = OscillatorInput {
                 waveform: [
@@ -743,7 +748,7 @@ mod tests {
         let length = 1021; // テーブルの区間数と互いに素にし、補間点の間も検査する。
         let fundamental = 91;
         for wave in BANDLIMITED {
-            let mut oscillator = Oscillator::new();
+            let mut oscillator = Oscillator::default();
             let input = OscillatorInput {
                 waveform: wave,
                 frequency_hz: 48000.0 * fundamental as f64 / length as f64,
@@ -816,7 +821,7 @@ mod tests {
                 2.5,
                 f64::from(i32::MAX),
             ] {
-                let mut oscillator = Oscillator::new();
+                let mut oscillator = Oscillator::default();
                 oscillator.state.phases = [0.0, 0.125, 0.25, 0.375, 0.5, 0.75, 0.875];
                 let before = oscillator.state.phases;
                 let input = OscillatorInput {
@@ -843,7 +848,7 @@ mod tests {
 
     #[test]
     fn noise_is_unit_amplitude_and_phase_modulation_preserves_its_sequence() {
-        let mut oscillator = Oscillator::new();
+        let mut oscillator = Oscillator::default();
         oscillator.state.noise = Random::from_seed(NOISE_SEED);
         let mut random = oscillator.state.noise;
         for offset in [-2.0, -0.37, 0.0, 0.61, 2.0] {
@@ -1032,7 +1037,7 @@ mod tests {
     fn stereo_panning_matches_equal_power_and_preserves_phase() {
         let mut input = test_input();
         input.frequency_hz = 440.0;
-        let mut oscillator = Oscillator::new();
+        let mut oscillator = Oscillator::default();
         for n in 1..=7 {
             for detune in [0.0, 25.0] {
                 for width in [0.0, 0.37, 1.0] {
@@ -1124,7 +1129,7 @@ mod tests {
             (8.0, 0.0),
             (9.0, 0.25),
         ] {
-            let mut oscillator = Oscillator::new();
+            let mut oscillator = Oscillator::default();
             let input = OscillatorInput {
                 frequency_hz,
                 ..test_input()
@@ -1136,7 +1141,7 @@ mod tests {
 
     #[test]
     fn phase_modes_apply_only_at_note_on_and_cover_all_unison_phases() {
-        let mut oscillator = Oscillator::new();
+        let mut oscillator = Oscillator::default();
         oscillator.state.random = Random::from_seed(NOISE_SEED);
         oscillator.state.phases = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
         let mut input = test_input();
@@ -1200,7 +1205,7 @@ mod tests {
         ] {
             for rate in [44100.0, 96000.0] {
                 for hz in [55.0, 1900.0, 21000.0] {
-                    let mut oscillator = Oscillator::new();
+                    let mut oscillator = Oscillator::default();
                     let mut input = OscillatorInput {
                         waveform: wave,
                         unison_voices: 7,
@@ -1255,7 +1260,7 @@ mod tests {
 
     #[test]
     fn smoothing_tracks_unwrapped_phase_and_resets_new_unison_slots() {
-        let mut oscillator = Oscillator::new();
+        let mut oscillator = Oscillator::default();
         let mut input = OscillatorInput {
             frequency_hz: 876.0,
             phase_modulated: true,
@@ -1326,7 +1331,7 @@ mod tests {
 
     // 位相0のまま、最初のNote On世代を反映してから検証する。
     fn sustained() -> Oscillator {
-        let mut oscillator = Oscillator::new();
+        let mut oscillator = Oscillator::default();
         let input = OscillatorInput {
             frequency_hz: 0.0,
             ..test_input()
@@ -1337,7 +1342,7 @@ mod tests {
 
     #[test]
     fn advancing_without_output_preserves_phase_noise_and_adaa_history() {
-        let mut full = Oscillator::new();
+        let mut full = Oscillator::default();
         let mut skipped = full.clone();
         let waves = [
             Waveform::Sine,
@@ -1376,7 +1381,7 @@ mod tests {
 
     #[test]
     fn inactive_samples_preserve_phase_and_silent_active_samples_advance() {
-        let mut oscillator = Oscillator::new();
+        let mut oscillator = Oscillator::default();
         let mut input = test_input();
         input.frequency_hz = 100.0;
         input.active = false;

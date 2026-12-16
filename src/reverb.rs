@@ -3,6 +3,8 @@
 
 //! 8本の遅延線をHouseholder行列で結合するステレオFDN。
 
+use crate::filter::{MIN_SAMPLE_RATE, valid_sample_rate};
+
 use std::f64::consts::TAU;
 
 const LENGTHS: [usize; 8] = [1493, 1747, 1999, 2287, 2591, 2927, 3301, 3917];
@@ -73,7 +75,7 @@ impl Reverb {
 
     /// setupProcessing専用。確保不能なら以前の設定を維持する。
     pub fn prepare(&mut self, sample_rate: f64) -> bool {
-        if !sample_rate.is_finite() || sample_rate < 44100. {
+        if !valid_sample_rate(sample_rate) {
             return false;
         }
         if self.state.sample_rate == sample_rate {
@@ -101,7 +103,7 @@ impl Reverb {
     }
 
     pub fn prepared_for(&self, sample_rate: f64) -> bool {
-        self.state.sample_rate == sample_rate && sample_rate >= 44100.0
+        self.state.sample_rate == sample_rate && sample_rate >= MIN_SAMPLE_RATE
     }
 
     pub fn set_mix(&mut self, mix: f64) {
@@ -160,7 +162,7 @@ impl Reverb {
 
     pub fn process_sample(&mut self, input: [f64; 2]) -> [f64; 2] {
         debug_assert!(
-            self.state.sample_rate >= 44100.0,
+            self.state.sample_rate >= MIN_SAMPLE_RATE,
             "prepare before processing"
         );
         let mut feedback = [0.; 8];

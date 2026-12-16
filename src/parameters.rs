@@ -212,16 +212,12 @@ pub const PROGRAM_NAME: &str = "Sine";
 
 /// 内蔵Sineの全設定。編集値から独立した固定の音色定義。
 pub fn sine_preset() -> [f64; COUNT] {
-    initial_values(
-        EnvelopeParameters {
-            attack_ms: 0.0,
-            hold_ms: 0.0,
-            decay_ms: 0.0,
-            sustain: 1.0,
-            release_ms: 0.0,
-        },
-        FilterType::None,
-    )
+    let mut plain = DEFAULT_PLAIN;
+    let envelope = [0.0, 0.0, 0.0, 1.0, 0.0];
+    plain[1..6].copy_from_slice(&envelope);
+    plain[14..19].copy_from_slice(&envelope);
+    plain[9] = f64::from(FilterType::None as u32);
+    std::array::from_fn(|i| to_normalized(i, plain[i]))
 }
 
 pub const CLIPPER_TYPES: [ClipperType; 2] = [ClipperType::Soft, ClipperType::Hard];
@@ -807,19 +803,16 @@ pub fn canonical(index: usize, value: f64) -> f64 {
         value
     }
 }
-pub fn defaults() -> [f64; COUNT] {
-    initial_values(DEFAULT_ENVELOPE, FilterType::LowPass1)
+
+/// ホストが列挙中の1項目だけでも初期値を取得できる。
+pub fn default_normalized(index: usize) -> f64 {
+    to_normalized(index, DEFAULT_PLAIN[index])
 }
 
-/// 初期音色とSineに共通する固定値。編集済みのパラメーターは参照しない。
-fn initial_values(p: EnvelopeParameters, filter: FilterType) -> [f64; COUNT] {
-    let mut plain = DEFAULT_PLAIN;
-    let envelope = [p.attack_ms, p.hold_ms, p.decay_ms, p.sustain, p.release_ms];
-    plain[1..6].copy_from_slice(&envelope);
-    plain[14..19].copy_from_slice(&envelope);
-    plain[9] = f64::from(filter as u32);
-    std::array::from_fn(|i| to_normalized(i, plain[i]))
+pub fn defaults() -> [f64; COUNT] {
+    std::array::from_fn(default_normalized)
 }
+
 pub fn eq(values: &[f64; COUNT]) -> crate::eq::EqParameters {
     crate::eq::EqParameters {
         enabled: to_plain(34, values[34]) != 0.0,
@@ -911,8 +904,7 @@ pub struct SharedParameters {
     values: [AtomicU64; COUNT],
 }
 impl SharedParameters {
-    pub fn new() -> Self {
-        let initial = defaults();
+    pub fn new(initial: &[f64; COUNT]) -> Self {
         Self {
             values: std::array::from_fn(|i| AtomicU64::new(initial[i].to_bits())),
         }

@@ -11,22 +11,26 @@ use std::sync::Once;
 mod spectrum;
 
 pub(super) const BANDS: usize = 27;
+pub(super) const MIN_PERIOD: usize = 4096;
 
-// floor(2^(k/2)), k=0..28 の重複する 1, 2 を除く。
-pub(super) const fn harmonic(i: usize) -> usize {
-    if i == 0 {
+/// 各帯域の最高倍音と1周期の区間数。通常波形と位相変調で同じ値を使う。
+pub(super) const fn band(i: usize) -> (usize, usize) {
+    // floor(2^(k/2)), k=0..28 の重複する 1, 2 を除く。
+    let harmonic = if i == 0 {
         1
     } else {
         (1usize << (i + 2)).isqrt()
-    }
-}
-
-pub(super) const fn length(h: usize) -> usize {
-    if h <= 512 { 4096 } else { 8 * h }
+    };
+    let length = if 8 * harmonic < MIN_PERIOD {
+        MIN_PERIOD
+    } else {
+        8 * harmonic
+    };
+    (harmonic, length)
 }
 
 pub(super) const fn primitive_cells(n: usize) -> usize {
-    if n == 4096 { n + 1 } else { n / 2 + 1 }
+    if n == MIN_PERIOD { n + 1 } else { n / 2 + 1 }
 }
 
 // 読出し側が定める最後の帯域の終端までを確保する。
@@ -78,13 +82,12 @@ impl Data {
         self.sine = std::array::from_fn(|i| (FRAC_PI_2 * i as f64 / 1024.).sin());
         self.detune = std::array::from_fn(|i| 2.0_f64.powf((i as f64 - 100.) / 1200.));
         integrate(
-            &coefficients(Waveform::Sine, 1, 4096),
-            &mut self.primitive[..primitive_cells(4096)],
+            &coefficients(Waveform::Sine, 1, MIN_PERIOD),
+            &mut self.primitive[..primitive_cells(MIN_PERIOD)],
         );
         for wave in [Waveform::Sawtooth, Waveform::Square, Waveform::Triangle] {
             for i in 0..BANDS {
-                let h = harmonic(i);
-                let n = length(h);
+                let (h, n) = band(i);
                 let cubic = coefficients(wave, h, n);
                 let samples = super::wavetable::range(wave, i);
                 let (cells, _) = self.samples[samples].as_chunks_mut::<32>();
@@ -179,7 +182,7 @@ fn integrate(cubic: &[[f64; 4]], output: &mut [[f64; 6]]) {
         second.add(b + c + d + e + f);
         mean.add(a + b / 2. + c / 3. + d / 4. + e / 5. + f / 6.);
     }
-    if n == 4096 {
+    if n == MIN_PERIOD {
         for cell in &mut output[..n] {
             cell[0] -= mean.value * step;
         }

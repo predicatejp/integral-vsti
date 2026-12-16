@@ -4,7 +4,7 @@
 //! 帯域ごとのFourier級数を、対称性と事前計算した4点Lagrange補間で読む。
 
 use super::Waveform;
-use super::generate::{BANDS, Tables, harmonic, length};
+use super::generate::{BANDS, Tables, band};
 
 const BAND_IDS: [u8; 15] = {
     let mut ids = [0; 15];
@@ -17,22 +17,36 @@ const BAND_IDS: [u8; 15] = {
     ids
 };
 
-const fn bands(mut offset: usize, divisor: usize) -> [Table; BANDS] {
-    let mut result = [Table {
-        offset: 0,
-        length: 0.,
-        harmonic: 0.,
-    }; BANDS];
-    let mut i = 0;
-    while i < BANDS {
-        let h = harmonic(i);
-        let n = length(h);
-        result[i] = Table {
+#[derive(Clone, Copy)]
+struct Table {
+    /// 各区間4個のlittle-endian f64係数を格納した位置（バイト）。
+    offset: usize,
+    /// 対称性で省略する前の、1周期の区間数。
+    length: f64,
+    /// このテーブルに含める最高倍音の番号。
+    harmonic: f64,
+}
+
+impl Table {
+    const fn new(i: usize, offset: usize) -> Self {
+        let (harmonic, length) = band(i);
+        Self {
             offset,
-            length: n as f64,
-            harmonic: h as f64,
-        };
-        offset = result[i].end(divisor);
+            length: length as f64,
+            harmonic: harmonic as f64,
+        }
+    }
+
+    const fn end(self, divisor: usize) -> usize {
+        self.offset + (self.length as usize / divisor + 1) * 32
+    }
+}
+
+const fn bands(offset: usize, divisor: usize) -> [Table; BANDS] {
+    let mut result = [Table::new(0, offset); BANDS];
+    let mut i = 1;
+    while i < BANDS {
+        result[i] = Table::new(i, result[i - 1].end(divisor));
         i += 1;
     }
     result
@@ -49,21 +63,7 @@ pub(super) fn range(wave: Waveform, i: usize) -> std::ops::Range<usize> {
     table.offset..table.end(if wave == Waveform::Sawtooth { 2 } else { 4 })
 }
 
-#[derive(Clone, Copy)]
-struct Table {
-    /// 各区間4個のlittle-endian f64係数を格納した位置（バイト）。
-    offset: usize,
-    /// 対称性で省略する前の、1周期の区間数。
-    length: f64,
-    /// このテーブルに含める最高倍音の番号。
-    harmonic: f64,
-}
-
 impl Table {
-    const fn end(self, divisor: usize) -> usize {
-        self.offset + (self.length as usize / divisor + 1) * 32
-    }
-
     #[inline]
     fn read_sample(&self, ready: Tables, phase: f64) -> f64 {
         let position = phase * self.length;
