@@ -5,7 +5,7 @@
 //! All phases in a difference use the same current band and unwrapped cycle coordinates.
 
 use super::Waveform;
-use super::generate::{BANDS, MIN_PERIOD, Tables, band};
+use super::generate::{BANDS, MIN_PERIOD, Tables, band, primitive_cells};
 
 #[derive(Clone, Copy)]
 struct Table {
@@ -31,9 +31,7 @@ impl Table {
     }
 
     const fn end(self) -> usize {
-        let n = self.n as usize;
-        let intervals = if n == MIN_PERIOD { n } else { n / 2 };
-        self.offset + 6 * (intervals + 1)
+        self.offset + 6 * primitive_cells(self.n as usize)
     }
 }
 
@@ -51,7 +49,7 @@ static SINE: [Table; 1] = [Table::new(0, 0)];
 static TRIANGLE: [Table; BANDS] = bands(SINE[0].end());
 static SQUARE: [Table; BANDS] = bands(TRIANGLE[BANDS - 1].end());
 static SAW: [Table; BANDS] = bands(SQUARE[BANDS - 1].end());
-pub(super) const ELEMENTS: usize = SAW[BANDS - 1].end();
+pub(super) const CELLS: usize = SAW[BANDS - 1].end() / 6;
 
 fn tables(w: Waveform) -> &'static [Table] {
     match w {
@@ -64,7 +62,7 @@ fn tables(w: Waveform) -> &'static [Table] {
 
 pub(super) fn range(wave: Waveform, i: usize) -> std::ops::Range<usize> {
     let table = &tables(wave)[i];
-    table.offset..table.end()
+    table.offset / 6..table.end() / 6
 }
 
 #[derive(Clone, Copy)]
@@ -164,7 +162,9 @@ impl Table {
     #[inline]
     fn coefficients(self, ready: Tables, i: usize) -> [f64; 6] {
         let at = self.offset + 6 * i;
-        ready.data().primitive[at..at + 6].try_into().unwrap()
+        ready.data().primitive.as_flattened()[at..at + 6]
+            .try_into()
+            .unwrap()
     }
     fn p1<const FOLDED: bool>(self, ready: Tables, q: f64) -> f64 {
         let (i, t, _) = self.loc::<FOLDED>(q);
@@ -271,7 +271,10 @@ mod tests {
             } else {
                 table.n * 0.5
             } as usize;
-            assert!((table.offset + (cells + 1) * 6) <= Tables::shared().data().primitive.len());
+            assert!(
+                (table.offset + (cells + 1) * 6)
+                    <= Tables::shared().data().primitive.as_flattened().len()
+            );
             for i in [0, cells / 2, cells] {
                 assert!(
                     table
