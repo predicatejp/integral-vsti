@@ -7,11 +7,12 @@ use crate::random::Random;
 #[path = "oscillator/adaa.rs"]
 mod adaa;
 
+#[path = "oscillator/generate.rs"]
+mod generate;
 #[cfg(test)]
 #[path = "oscillator/reference.rs"]
 pub(crate) mod reference;
-#[path = "oscillator_tables.rs"]
-mod tables;
+pub(crate) use generate::Tables;
 #[path = "oscillator/wavetable.rs"]
 mod wavetable;
 
@@ -30,60 +31,63 @@ unsafe fn interpolate(position: f64, table: &[f64]) -> f64 {
 /// ユニゾン7音分の左右倍率。Synthesizerが1組を保持し、各Voiceへ借用で渡す。
 pub type PanningGains = [[f64; 2]; 7];
 
-/// 実発音数・Width・Panから共通の定位係数を作る純粋計算。不正値には無音係数を返す。
-/// 中央・端点以外は既存の四半周期表でequal-powerのsin/cosを線形補間する。
-pub fn panning_gains(count: usize, width: f64, pan: f64) -> PanningGains {
-    if !((1..=7).contains(&count) & (0.0..=1.0).contains(&width) & (-1.0..=1.0).contains(&pan)) {
-        return [[0.0; 2]; 7];
+impl Tables {
+    /// 実発音数・Width・Panから共通の定位係数を作る純粋計算。不正値には無音係数を返す。
+    /// 中央・端点以外は既存の四半周期表でequal-powerのsin/cosを線形補間する。
+    pub fn panning_gains(self, count: usize, width: f64, pan: f64) -> PanningGains {
+        if !((1..=7).contains(&count) & (0.0..=1.0).contains(&width) & (-1.0..=1.0).contains(&pan))
+        {
+            return [[0.0; 2]; 7];
+        }
+        let mut result = [[1.0; 2]; 7];
+        for (k, gains) in result[..count].iter_mut().enumerate() {
+            let spread = if count == 1 {
+                0.0
+            } else {
+                2.0 * k as f64 / (count - 1) as f64 - 1.0
+            };
+            let position = (pan + (1.0 - pan.abs()) * width * spread).clamp(-1.0, 1.0);
+            *gains = match position {
+                -1.0 => [std::f64::consts::SQRT_2, 0.0],
+                0.0 => [1.0; 2],
+                1.0 => [0.0, std::f64::consts::SQRT_2],
+                _ => {
+                    let x = (position + 1.0) * 512.0;
+                    // SAFETY: 有限のpositionを[-1,1]へ制限済み。両位置は0〜1024、表は1025要素。
+                    let (left, right) = unsafe {
+                        (
+                            interpolate(1024.0 - x, &self.data().sine),
+                            interpolate(x, &self.data().sine),
+                        )
+                    };
+                    [
+                        left * std::f64::consts::SQRT_2,
+                        right * std::f64::consts::SQRT_2,
+                    ]
+                }
+            };
+        }
+        result
     }
-    let mut result = [[1.0; 2]; 7];
-    for (k, gains) in result[..count].iter_mut().enumerate() {
-        let spread = if count == 1 {
-            0.0
-        } else {
-            2.0 * k as f64 / (count - 1) as f64 - 1.0
-        };
-        let position = (pan + (1.0 - pan.abs()) * width * spread).clamp(-1.0, 1.0);
-        *gains = match position {
-            -1.0 => [std::f64::consts::SQRT_2, 0.0],
-            0.0 => [1.0; 2],
-            1.0 => [0.0, std::f64::consts::SQRT_2],
-            _ => {
-                let x = (position + 1.0) * 512.0;
-                // SAFETY: 有限のpositionを[-1,1]へ制限済み。両位置は0〜1024、表は1025要素。
-                let (left, right) = unsafe {
-                    (
-                        interpolate(1024.0 - x, &tables::SINE),
-                        interpolate(x, &tables::SINE),
-                    )
-                };
-                [
-                    left * std::f64::consts::SQRT_2,
-                    right * std::f64::consts::SQRT_2,
-                ]
-            }
-        };
+
+    /// −100〜100 centの倍率。ホストの連続値やユニゾン配置の小数centも保持する。
+    fn detune_ratio(self, cents: f64) -> f64 {
+        // SAFETY: 検証済みのDetuneとユニゾン配置からcentsは有限の−100〜100。表は201要素。
+        unsafe { interpolate(cents + 100.0, &self.data().detune) }
     }
-    result
-}
 
-/// −100〜100 centの倍率。ホストの連続値やユニゾン配置の小数centも保持する。
-fn detune_ratio(cents: f64) -> f64 {
-    // SAFETY: 検証済みのDetuneとユニゾン配置からcentsは有限の−100〜100。表は201要素。
-    unsafe { interpolate(cents + 100.0, &tables::DETUNE) }
-}
-
-/// 1/4周期1024区間と対称性による正弦波。入力位相は[0, 1)。実効値補正は行わない。
-fn sine_sample(phase: f64) -> f64 {
-    let position = phase * 4.0;
-    // SAFETY: 検証済みの保持位相は有限の[0,1]で、positionは[0,4]。
-    let quadrant = unsafe { position.to_int_unchecked::<i32>() };
-    let fraction = position - f64::from(quadrant);
-    // 偶数象限はfraction、奇数象限は1-fractionへ折り返す。
-    let folded = (f64::from(quadrant & 1) - fraction).abs();
-    // SAFETY: 位相は有限の0〜1（更新時の丸めによる1も含む）。折り返し位置は0〜1024。
-    let value = unsafe { interpolate(folded * 1024.0, &tables::SINE) };
-    value * (1.0 - f64::from(quadrant & 2))
+    /// 1/4周期1024区間と対称性による正弦波。入力位相は[0, 1)。実効値補正は行わない。
+    fn sine_sample(self, phase: f64) -> f64 {
+        let position = phase * 4.0;
+        // SAFETY: 検証済みの保持位相は有限の[0,1]で、positionは[0,4]。
+        let quadrant = unsafe { position.to_int_unchecked::<i32>() };
+        let fraction = position - f64::from(quadrant);
+        // 偶数象限はfraction、奇数象限は1-fractionへ折り返す。
+        let folded = (f64::from(quadrant & 1) - fraction).abs();
+        // SAFETY: 位相は有限の0〜1（更新時の丸めによる1も含む）。折り返し位置は0〜1024。
+        let value = unsafe { interpolate(folded * 1024.0, &self.data().sine) };
+        value * (1.0 - f64::from(quadrant & 2))
+    }
 }
 
 /// 周期波4種と一様分布のホワイトノイズ。
@@ -141,12 +145,12 @@ impl OscillatorInput {
         1 + (self.unison_voices as usize - 1) * usize::from(self.detune_cents != 0.0)
     }
 
-    fn frequency_ratio(&self, k: usize) -> f64 {
+    fn frequency_ratio(&self, k: usize, tables: Tables) -> f64 {
         let intervals = self.unison_voices - 1;
         // N=1では分母を1、中心からの差を0として、同じ式で倍率1を得る。
         let cents = self.detune_cents
             * (2.0 * k as f64 / f64::from(intervals.max(1)) - f64::from(intervals.min(1)));
-        detune_ratio(cents)
+        tables.detune_ratio(cents)
     }
 
     pub fn is_valid(&self) -> bool {
@@ -160,6 +164,7 @@ impl OscillatorInput {
 /// 発振器回路の内部状態。イベント処理からは書き換えない。
 #[derive(Clone, Copy)]
 pub struct OscillatorState {
+    tables: Tables,
     /// 次に生成するサンプルの位相（周期単位、0以上1未満。境界の丸めで1となる場合もある）。
     /// 初期値は0。Note On時はphase_modeに従い、release完了後と処理停止中は進めない。
     phases: [f64; 7],
@@ -207,11 +212,13 @@ pub struct Oscillator {
 
 impl Oscillator {
     pub fn new() -> Self {
+        let tables = Tables::shared();
         Self {
             state: OscillatorState {
+                tables,
                 phases: [0.0; 7],
                 history: [[0.; 2]; 7],
-                bank: [adaa::Bank::new(Waveform::Sine, 0.); 7],
+                bank: [adaa::Bank::new(tables, Waveform::Sine, 0.); 7],
                 valid: false,
                 rendered_count: 0,
                 random: Random::new(),
@@ -219,7 +226,7 @@ impl Oscillator {
                 note_generation: 0,
                 unison_input: (0, 0.0),
                 frequency_input: (0.0, 0.0, Waveform::Sine, 0),
-                bands: [wavetable::Selection::EMPTY; 7],
+                bands: [wavetable::Selection::empty(tables); 7],
                 frequency_ratios: [1.0; 7],
                 phase_increments: [0.0; 7],
             },
@@ -420,7 +427,7 @@ impl Oscillator {
             }
         } else {
             for (value, &phase) in values[..count].iter_mut().zip(&self.state.phases) {
-                *value = sine_sample(phase);
+                *value = self.state.tables.sine_sample(phase);
             }
         }
     }
@@ -455,7 +462,7 @@ impl Oscillator {
     #[cfg(test)]
     fn read_sample(&self, wave: Waveform, phase: f64, k: usize) -> f64 {
         match wave {
-            Waveform::Sine => sine_sample(phase),
+            Waveform::Sine => self.state.tables.sine_sample(phase),
             Waveform::Noise => 2.0 * phase - 1.0,
             _ => self.state.bands[k].generate_sample(wave, phase),
         }
@@ -473,7 +480,7 @@ impl Oscillator {
                 self.state.rendered_count = count;
             }
             for (k, ratio) in self.state.frequency_ratios[..count].iter_mut().enumerate() {
-                *ratio = input.frequency_ratio(k);
+                *ratio = input.frequency_ratio(k, self.state.tables);
             }
             self.state.unison_input = unison;
         }
@@ -496,10 +503,14 @@ impl Oscillator {
                 let hz = (input.frequency_hz * ratio).min(f64::MAX);
                 // 変調の切替もfrequencyの比較に含むため、次に読む帯域だけを準備する。
                 if input.phase_modulated {
-                    self.state.bank[k] =
-                        adaa::Bank::new(input.waveform, (hz / sample_rate).min(1.0));
+                    self.state.bank[k] = adaa::Bank::new(
+                        self.state.tables,
+                        input.waveform,
+                        (hz / sample_rate).min(1.0),
+                    );
                 } else if !matches!(input.waveform, Waveform::Sine | Waveform::Noise) {
                     self.state.bands[k] = wavetable::Selection::new(
+                        self.state.tables,
                         input.waveform,
                         if hz < sample_rate {
                             hz / sample_rate
@@ -545,6 +556,16 @@ mod tests {
     use super::*;
 
     const BANDLIMITED: [Waveform; 3] = [Waveform::Triangle, Waveform::Square, Waveform::Sawtooth];
+
+    #[test]
+    fn oscillators_share_tables_across_threads() {
+        let other = std::thread::spawn(|| Oscillator::new().state.tables.data());
+        let local = Oscillator::new();
+        assert!(std::ptr::eq(
+            local.state.tables.data(),
+            other.join().unwrap()
+        ));
+    }
 
     #[test]
     fn single_voice_path_preserves_samples_and_state_at_changes() {
@@ -629,8 +650,10 @@ mod tests {
                 let h = 2.0_f64.powf(f64::from(band) / 2.0).floor();
                 for fraction in [0.9, 0.95, 1.0] {
                     let boundary = 0.5 / h * fraction;
-                    let left = wavetable::Selection::new(wave, boundary * (1.0 - 1e-10));
-                    let right = wavetable::Selection::new(wave, boundary * (1.0 + 1e-10));
+                    let left =
+                        wavetable::Selection::new(Tables::shared(), wave, boundary * (1.0 - 1e-10));
+                    let right =
+                        wavetable::Selection::new(Tables::shared(), wave, boundary * (1.0 + 1e-10));
                     for n in 0..=257 {
                         let phase = f64::from(n) / 257.0;
                         let a = left.generate_sample(wave, phase);
@@ -702,7 +725,7 @@ mod tests {
             let actual = combined.generate_sample(&input, rate);
             for (k, single) in singles.iter_mut().enumerate() {
                 let individual = OscillatorInput {
-                    frequency_hz: input.frequency_hz * input.frequency_ratio(k),
+                    frequency_hz: input.frequency_hz * input.frequency_ratio(k, Tables::shared()),
                     unison_voices: 1,
                     detune_cents: 0.0,
                     ..input
@@ -856,12 +879,8 @@ mod tests {
         for n in 1..=7 {
             for detune in [0.0, 1.0, 100.0] {
                 for mode in [PhaseMode::Keep, PhaseMode::Zero, PhaseMode::Random] {
-                    let mut reference = Oscillator {
-                        state: initial.state,
-                    };
-                    let mut actual = Oscillator {
-                        state: initial.state,
-                    };
+                    let mut reference = initial.clone();
+                    let mut actual = initial.clone();
                     let a = OscillatorInput {
                         unison_voices: n,
                         detune_cents: detune,
@@ -875,7 +894,7 @@ mod tests {
                         frequency_hz: 0.0,
                         ..input
                     };
-                    let gains = panning_gains(a.rendered_voices(), 1.0, 0.0);
+                    let gains = Tables::shared().panning_gains(a.rendered_voices(), 1.0, 0.0);
                     for i in 0..16 {
                         // 再ノートオンでもPhaseに依存せず、ノイズ列を引き継ぐ。
                         let generation = 1 + i / 4;
@@ -897,7 +916,7 @@ mod tests {
             }
         }
         let mut oscillator = initial;
-        let gains = panning_gains(1, 1.0, 0.0);
+        let gains = Tables::shared().panning_gains(1, 1.0, 0.0);
         audio_sample(&mut oscillator, &input, 48000.0, &gains);
         input.active = false;
         for _ in 0..49 {
@@ -935,7 +954,7 @@ mod tests {
                     detune_cents: 25.0,
                     ..test_input()
                 };
-                let gains = panning_gains(n as usize, width, 0.0);
+                let gains = Tables::shared().panning_gains(n as usize, width, 0.0);
                 let (mut sum, mut energy, mut cross, mut lag) = ([0.0; 2], [0.0; 2], 0.0, 0.0);
                 let mut previous = 0.0;
                 for _ in 0..65536 {
@@ -970,7 +989,7 @@ mod tests {
         // 全1024区間の端点と内部7点。線形補間の最大誤差を解析式と比較する。
         for i in 0..=8192 {
             let pan = i as f64 / 4096.0 - 1.0;
-            let [left, right] = panning_gains(1, 0.0, pan)[0];
+            let [left, right] = Tables::shared().panning_gains(1, 0.0, pan)[0];
             let angle = (pan + 1.0) * std::f64::consts::FRAC_PI_4;
             assert!((left - std::f64::consts::SQRT_2 * angle.cos()).abs() < 4.17e-7);
             assert!((right - std::f64::consts::SQRT_2 * angle.sin()).abs() < 4.17e-7);
@@ -979,15 +998,18 @@ mod tests {
         for count in 1..=7 {
             for width in [0.0, 0.37, 1.0] {
                 assert_eq!(
-                    &panning_gains(count, width, -1.0)[..count],
+                    &Tables::shared().panning_gains(count, width, -1.0)[..count],
                     &[[std::f64::consts::SQRT_2, 0.0]; 7][..count]
                 );
                 assert_eq!(
-                    &panning_gains(count, width, 1.0)[..count],
+                    &Tables::shared().panning_gains(count, width, 1.0)[..count],
                     &[[0.0, std::f64::consts::SQRT_2]; 7][..count]
                 );
             }
-            assert_eq!(panning_gains(count, 0.0, 0.0), [[1.0; 2]; 7]);
+            assert_eq!(
+                Tables::shared().panning_gains(count, 0.0, 0.0),
+                [[1.0; 2]; 7]
+            );
         }
         for (count, width, pan) in [
             (0, 0.0, 0.0),
@@ -999,7 +1021,10 @@ mod tests {
             (1, 0.0, -1.1),
             (1, 0.0, f64::NAN),
         ] {
-            assert_eq!(panning_gains(count, width, pan), [[0.0; 2]; 7]);
+            assert_eq!(
+                Tables::shared().panning_gains(count, width, pan),
+                [[0.0; 2]; 7]
+            );
         }
     }
 
@@ -1027,11 +1052,12 @@ mod tests {
                             let position = pan + width * (1.0 - pan.abs()) * spread;
                             let angle = (position + 1.0) * std::f64::consts::FRAC_PI_4;
                             // Sineのピーク0.5*sqrt(2)、中央補正sqrt(2)、ユニゾン補正1/sqrt(N)。
-                            let sample = sine_sample(phase) / (count as f64).sqrt();
+                            let sample =
+                                Tables::shared().sine_sample(phase) / (count as f64).sqrt();
                             expected[0] += sample * angle.cos();
                             expected[1] += sample * angle.sin();
                         }
-                        let gains = panning_gains(count, width, pan);
+                        let gains = Tables::shared().panning_gains(count, width, pan);
                         let actual = audio_sample(&mut oscillator, &input, 48_000.0, &gains);
                         for ch in 0..2 {
                             // 最大7音の合成誤差。単体係数の上限は専用テストで確認する。
@@ -1062,7 +1088,10 @@ mod tests {
 
     #[test]
     fn interpolation_preserves_integer_boundaries_and_fractional_positions() {
-        for table in [&tables::SINE[..], &tables::DETUNE[..]] {
+        for table in [
+            &Tables::shared().data().sine[..],
+            &Tables::shared().data().detune[..],
+        ] {
             let end = (table.len() - 1) as f64;
             for i in 0..table.len() {
                 let point = i as f64;
@@ -1134,9 +1163,13 @@ mod tests {
             assert!((0.0..1.0).contains(&phase));
             assert!(!phases[..i].contains(&phase));
         }
-        let expected =
-            phases.into_iter().map(sine_sample).sum::<f64>() * 0.5 * std::f64::consts::SQRT_2
-                / 7.0_f64.sqrt();
+        let expected = phases
+            .into_iter()
+            .map(|x| Tables::shared().sine_sample(x))
+            .sum::<f64>()
+            * 0.5
+            * std::f64::consts::SQRT_2
+            / 7.0_f64.sqrt();
         assert!((sample - expected).abs() < 1e-15);
         let random = oscillator.state.random;
         audio_sample(&mut oscillator, &input, 48_000.0, &[[1.0; 2]; 7]);
@@ -1183,8 +1216,11 @@ mod tests {
                     let expected: [f64; 7] = std::array::from_fn(|k| {
                         let q = oscillator.state.phases[k] + input.phase_modulation;
                         let inc = oscillator.state.phase_increments[k];
-                        let bank =
-                            adaa::Bank::new(wave, (hz * input.frequency_ratio(k) / rate).min(1.0));
+                        let bank = adaa::Bank::new(
+                            Tables::shared(),
+                            wave,
+                            (hz * input.frequency_ratio(k, Tables::shared()) / rate).min(1.0),
+                        );
                         bank.generate_sample(q, q - inc, q - 2.0 * inc)
                     });
                     let actual = oscillator.generate_sample(&input, rate);
@@ -1200,10 +1236,13 @@ mod tests {
                     let (mut signal, mut error) = (0.0, 0.0);
                     for (k, phase) in phases.into_iter().enumerate() {
                         let expected = if wave == Waveform::Sine {
-                            sine_sample(phase)
+                            Tables::shared().sine_sample(phase)
                         } else {
-                            let inc = input.frequency_hz * input.frequency_ratio(k) / rate;
-                            wavetable::Selection::new(wave, inc).generate_sample(wave, phase)
+                            let inc = input.frequency_hz
+                                * input.frequency_ratio(k, Tables::shared())
+                                / rate;
+                            wavetable::Selection::new(Tables::shared(), wave, inc)
+                                .generate_sample(wave, phase)
                         };
                         signal += expected * expected;
                         error += (actual.values[k] - expected).powi(2);
@@ -1222,7 +1261,7 @@ mod tests {
             phase_modulated: true,
             ..test_input()
         };
-        let bank = adaa::Bank::new(Waveform::Sine, 876.0 / 48000.0);
+        let bank = adaa::Bank::new(Tables::shared(), Waveform::Sine, 876.0 / 48000.0);
         let increment = input.frequency_hz / 48000.0;
         let mut history = [-increment, -2.0 * increment];
         // Miriでも複数の位相折返しを通し、後続のユニゾン切替を照合する。
@@ -1261,7 +1300,7 @@ mod tests {
         let phase = oscillator.state.phases[0];
         assert_eq!(
             oscillator.generate_sample(&input, 48000.0).values[0],
-            sine_sample(phase)
+            Tables::shared().sine_sample(phase)
         );
         assert!(!oscillator.state.valid);
         input.phase_modulated = true;
@@ -1299,7 +1338,7 @@ mod tests {
     #[test]
     fn advancing_without_output_preserves_phase_noise_and_adaa_history() {
         let mut full = Oscillator::new();
-        let mut skipped = Oscillator { state: full.state };
+        let mut skipped = full.clone();
         let waves = [
             Waveform::Sine,
             Waveform::Triangle,
@@ -1376,12 +1415,13 @@ mod tests {
         let points = 200_003;
         for i in 0..points {
             let phase = i as f64 / points as f64;
-            let value = sine_sample(phase);
+            let value = Tables::shared().sine_sample(phase);
             sine_error = sine_error.max((value - (std::f64::consts::TAU * phase).sin()).abs());
             energy += value * value;
             let cents = -100.0 + 200.0 * phase;
-            detune_error =
-                detune_error.max((detune_ratio(cents) / 2.0_f64.powf(cents / 1200.0) - 1.0).abs());
+            detune_error = detune_error.max(
+                (Tables::shared().detune_ratio(cents) / 2.0_f64.powf(cents / 1200.0) - 1.0).abs(),
+            );
         }
         assert!(sine_error < 2.95e-7);
         assert!(detune_error < 4.18e-8);
@@ -1393,15 +1433,20 @@ mod tests {
     fn table_endpoints_and_quadrant_edges_are_continuous() {
         for cents in -100..=100 {
             assert!(
-                (detune_ratio(cents as f64) - 2.0_f64.powf(cents as f64 / 1200.0)).abs() < 1e-15
+                (Tables::shared().detune_ratio(cents as f64) - 2.0_f64.powf(cents as f64 / 1200.0))
+                    .abs()
+                    < 1e-15
             );
         }
-        assert_eq!(detune_ratio(0.0), 1.0);
+        assert_eq!(Tables::shared().detune_ratio(0.0), 1.0);
         for edge in [0.0_f64, 0.25, 0.5, 0.75, 1.0] {
             for phase in [edge.next_down(), edge, edge.next_up()] {
                 if (0.0..=1.0).contains(&phase) {
                     assert!(
-                        (sine_sample(phase) - (std::f64::consts::TAU * phase).sin()).abs() < 1e-14
+                        (Tables::shared().sine_sample(phase)
+                            - (std::f64::consts::TAU * phase).sin())
+                        .abs()
+                            < 1e-14
                     );
                 }
             }
@@ -1518,7 +1563,8 @@ mod tests {
             input.detune_cents = 0.0;
             input.active = true;
             input.note_generation += 1;
-            let expected = 0.5 * std::f64::consts::SQRT_2 * sine_sample(held_phases[0]);
+            let expected =
+                0.5 * std::f64::consts::SQRT_2 * Tables::shared().sine_sample(held_phases[0]);
             assert!(
                 (audio_sample(&mut state, &input, 48000.0, &[[1.0; 2]; 7])[0] - expected).abs()
                     < 1e-12

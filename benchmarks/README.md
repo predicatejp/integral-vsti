@@ -241,14 +241,9 @@ Detuneの連続変調は`oscillator/Sine/u7/detune-changing`と`synth/p32/u7/det
 どちらも5〜79.925 centを0.075 centずつ毎サンプル更新します。後者は正弦波・LP2です。
 定常入力のキャッシュ後に残るテーブル参照の効果を、同じ計測コードで比較してください。
 
-本体の固定テーブルは`src/oscillator_tables.rs`（f64、Detune 201値・四半周期正弦波1025値、合計9808 bytes）です。
-初期化や確保は音声処理内で行いません。正弦波の実効値補正は行いません。
-再生成が必要なときだけ次を実行します（通常のビルドには不要）:
-
-```sh
-rustc --edition=2024 scripts/generate-oscillator-tables.rs -o target/generate-oscillator-tables
-target/generate-oscillator-tables > src/oscillator_tables.rs
-```
+音源の初回作成時に、Detune倍率、四半周期正弦波、帯域別の補間係数、位相変調用の原始関数を生成します。
+同じモジュールの全インスタンスで表を共有し、音声処理中は生成や確保を行いません。
+初回の生成時間は演奏区間の計測に含まれません。
 
 一度限りのテーブル比較実験の条件・結果は[Wiki](https://github.com/predicatejp/integral-vsti/wiki)に記録しています。
 実験用プログラムはこのディレクトリには含めません。
