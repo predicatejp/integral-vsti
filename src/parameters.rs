@@ -3,25 +3,51 @@
 
 //! 音源パラメーターの共通定義・値変換・共有値。
 
-use crate::distortion::{ClipperType, DistortionParameters};
-use crate::envelope::{DEFAULT_ENVELOPE, EnvelopeParameters};
+use crate::distortion::ClipperType;
+use crate::envelope::DEFAULT_ENVELOPE;
 use crate::filter::FilterType;
 use crate::oscillator::{PhaseMode, Waveform};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "parameters/automation.rs"]
 pub mod automation;
+#[path = "parameters/changes.rs"]
+mod changes;
+#[path = "parameters/dsp.rs"]
+mod dsp;
 #[path = "parameters/state.rs"]
 pub mod state;
+
+pub(crate) use changes::ParameterChanges;
+pub use dsp::{chorus, compressor, delay, distortion, envelope, eq, phaser, reverb};
 
 pub const COUNT: usize = 134;
 pub const PORTAMENTO: usize = 132;
 pub const PITCH: usize = 133;
+
+/// Osc1・Osc2・Osc3のVolume設定位置。
+pub const OSCILLATOR_VOLUMES: [usize; 3] = [22, 25, 28];
+
+/// 音色設定と別に公開するプログラム選択ID（PROG）。
+pub const PROGRAM_ID: u32 = 0x5052_4f47;
+/// 変更キュー配列では音色設定の末尾にProgramを置く。保存する値には含めない。
+pub const PROGRAM_INDEX: usize = COUNT;
+pub const PROGRAM_NAME: &str = "Sine";
+
 /// ホストのピッチベンド受信値。音色の保存対象とGUIから独立させる。
 pub const PITCH_BEND_ID: u32 = 0x4245_4e44;
 pub const PITCH_BEND_INDEX: usize = COUNT + 1;
 pub const HOST_COUNT: usize = COUNT + 2;
-/// 各スロットの種類、Clipper/Gain/Mix、Delayの音価/Feedback/Mix/Stereo、ReverbのDecay/Damping/Size/Mix、ChorusのTime/Depth/Rate/Detune/Feedback/Mix、PhaserのCenter/Depth/Rate/Feedback/Mix、CompressorのThreshold/Ratio/Attack/Release/Knee/Makeup/Mix。IDは位置に固定する。
+
+/// スロットごとのパラメーター位置。設定を交換してもホストのIDは位置に固定する。
+///
+/// - 0: エフェクトの種類
+/// - 1〜3: Distortion の Clipper / Gain / Mix
+/// - 4〜7: Delay の音価 / Feedback / Mix / Stereo
+/// - 8〜11: Reverb の Decay / Damping / Size / Mix
+/// - 12〜17: Chorus の Time / Depth / Rate / Detune / Feedback / Mix
+/// - 18〜22: Phaser の Center / Depth / Rate / Feedback / Mix
+/// - 23〜29: Compressor の Threshold / Ratio / Attack / Release / Knee / Makeup / Mix
 pub const EFFECT_SLOTS: [[usize; 30]; 3] = [
     [
         42, 31, 32, 33, 51, 52, 53, 60, 63, 64, 65, 66, 75, 76, 77, 78, 79, 80, 93, 94, 95, 96, 97,
@@ -36,6 +62,7 @@ pub const EFFECT_SLOTS: [[usize; 30]; 3] = [
         107, 123, 124, 125, 126, 127, 128, 129,
     ],
 ];
+
 pub const EFFECT_TYPES: [crate::effects::EffectType; 7] = [
     crate::effects::EffectType::Off,
     crate::effects::EffectType::Chorus,
@@ -56,170 +83,6 @@ pub const DELAY_BEATS: [&str; 14] = [
     "1/2", "1/2 D", "1/1",
 ];
 
-/// 同じ種類の設定は全スロットで同じ単位・量子化を用いる。
-pub const fn control_kind(index: usize) -> usize {
-    match index {
-        PORTAMENTO => 1, // AHDSRと同じ時間軸。
-        45 | 48 => 31,
-        46 | 49 => 32,
-        47 | 50 => 33,
-        42..=44 => 42,
-        54 | 57 => 51,
-        55 | 58 => 52,
-        53 | 56 | 59 => 33,
-        61 | 62 => 60,
-        67 | 71 => 63,
-        68 | 72 => 64,
-        69 | 73 => 65,
-        66 | 70 | 74 => 33,
-        81 | 87 => 75,
-        82 | 88 => 76,
-        83 | 89 => 77,
-        84 | 90 => 78,
-        85 | 91 => 79,
-        80 | 86 | 92 => 33,
-        98 | 103 => 93,
-        99 | 104 => 94,
-        95 | 100 | 105 => 77,
-        96 | 101 | 106 => 79,
-        97 | 102 | 107 => 33,
-        109..=129 => match (index - 109) % 7 {
-            2 => 1,  // Attack: 既存の時間軸を共用する。
-            3 => 5,  // Release
-            6 => 33, // Mix
-            kind => 109 + kind,
-        },
-        _ => index,
-    }
-}
-
-/// 1回の比較で得た変更位置を、Synthと各エフェクトへ共有する。
-pub(crate) struct ParameterChanges([u64; COUNT.div_ceil(64)]);
-
-/// Master Volume（13）とFX・EQ・Limiter（31〜129）だけならVoiceの入力は変わらない。
-/// ホストから届くProgramとPitch Bendも判定する。
-#[inline]
-pub(crate) fn automation_affects_voices(mask: automation::AutomationMask) -> bool {
-    let changes = ParameterChanges(mask);
-    changes.any(0, 13) || changes.any(14, 31) || changes.any(130, HOST_COUNT)
-}
-
-impl ParameterChanges {
-    #[inline]
-    pub fn new(values: &[f64; COUNT], previous: &[f64; COUNT]) -> Self {
-        use std::arch::x86_64::*;
-        let mut words = [0; COUNT.div_ceil(64)];
-        for (word, output) in words.iter_mut().enumerate().take(COUNT / 64) {
-            for group in 0..4 {
-                let offset = word * 64 + group * 16;
-                // 対応するx86_64ではSSE2を常備する。offset..offset+16は両配列内。
-                // !=比較はNaNを変更、+0/-0を同値とし、符号付きpackは-1/0を保持する。
-                let bits = unsafe {
-                    let pairs = std::array::from_fn::<_, 8, _>(|pair| {
-                        _mm_cmpneq_pd(
-                            _mm_loadu_pd(values.as_ptr().add(offset + pair * 2)),
-                            _mm_loadu_pd(previous.as_ptr().add(offset + pair * 2)),
-                        )
-                    });
-                    let quarters = std::array::from_fn::<_, 4, _>(|i| {
-                        _mm_castps_si128(_mm_shuffle_ps::<0x88>(
-                            _mm_castpd_ps(pairs[2 * i]),
-                            _mm_castpd_ps(pairs[2 * i + 1]),
-                        ))
-                    });
-                    _mm_movemask_epi8(_mm_packs_epi16(
-                        _mm_packs_epi32(quarters[0], quarters[1]),
-                        _mm_packs_epi32(quarters[2], quarters[3]),
-                    ))
-                };
-                *output |= (bits as u64) << (group * 16);
-            }
-        }
-        for index in COUNT / 64 * 64..COUNT {
-            words[index / 64] |= u64::from(values[index] != previous[index]) << (index % 64);
-        }
-        Self(words)
-    }
-
-    /// 呼出し元が更新した候補だけ比較する。候補外の値は既存値と同じであること。
-    #[inline]
-    pub fn from_candidates(
-        values: &[f64; COUNT],
-        previous: &[f64; COUNT],
-        candidates: [u64; COUNT.div_ceil(64)],
-    ) -> Self {
-        let mut words = [0; COUNT.div_ceil(64)];
-        for (word, mut pending) in candidates.into_iter().enumerate() {
-            while pending != 0 {
-                let bit = pending.trailing_zeros() as usize;
-                let index = word * 64 + bit;
-                pending &= pending - 1;
-                words[word] |= u64::from(values[index] != previous[index]) << bit;
-            }
-        }
-        Self(words)
-    }
-
-    /// DSPの保存値を更新するための、64項目ずつの数値変更mask。
-    #[inline]
-    pub fn words(&self) -> [u64; COUNT.div_ceil(64)] {
-        self.0
-    }
-
-    #[inline]
-    pub fn contains(&self, index: usize) -> bool {
-        self.0[index / 64] & (1 << (index % 64)) != 0
-    }
-
-    #[inline]
-    pub fn any(&self, first: usize, end: usize) -> bool {
-        let first_word = first / 64;
-        let last_word = (end - 1) / 64;
-        let low = u64::MAX << (first % 64);
-        let high = u64::MAX >> (63 - (end - 1) % 64);
-        if first_word == last_word {
-            self.0[first_word] & low & high != 0
-        } else {
-            (self.0[first_word] & low | self.0[last_word] & high) != 0
-                || self.0[first_word + 1..last_word]
-                    .iter()
-                    .any(|word| *word != 0)
-        }
-    }
-}
-
-/// 隣接スロットの種類と全設定を交換する。ホストのIDは移動しない。
-pub fn swap_effects(values: &mut [f64; COUNT], first: usize) {
-    for (a, b) in EFFECT_SLOTS[first].into_iter().zip(EFFECT_SLOTS[first + 1]) {
-        values.swap(a, b);
-    }
-}
-/// Osc1・Osc2・Osc3のVolume設定位置。
-pub const OSCILLATOR_VOLUMES: [usize; 3] = [22, 25, 28];
-
-pub fn is_volume(index: usize) -> bool {
-    matches!(index, 13 | 22 | 25 | 28)
-}
-
-pub fn is_waveform(index: usize) -> bool {
-    matches!(index, 0 | 23 | 26)
-}
-/// 音色設定と別に公開するプログラム選択ID（PROG）。
-pub const PROGRAM_ID: u32 = 0x5052_4f47;
-/// 変更キュー配列では音色設定の末尾にProgramを置く。保存する値には含めない。
-pub const PROGRAM_INDEX: usize = COUNT;
-pub const PROGRAM_NAME: &str = "Sine";
-
-/// 内蔵Sineの全設定。編集値から独立した固定の音色定義。
-pub fn sine_preset() -> [f64; COUNT] {
-    let mut plain = DEFAULT_PLAIN;
-    let envelope = [0.0, 0.0, 0.0, 1.0, 0.0];
-    plain[1..6].copy_from_slice(&envelope);
-    plain[14..19].copy_from_slice(&envelope);
-    plain[9] = f64::from(FilterType::None as u32);
-    std::array::from_fn(|i| to_normalized(i, plain[i]))
-}
-
 pub const CLIPPER_TYPES: [ClipperType; 2] = [ClipperType::Soft, ClipperType::Hard];
 pub const CLIPPER_NAMES: [&str; 2] = ["Soft", "Hard"];
 
@@ -237,6 +100,7 @@ pub const WAVEFORMS: [Waveform; 5] = [
     Waveform::Noise,
 ];
 pub const WAVEFORM_NAMES: [&str; 5] = ["Sine", "Triangle", "Square", "Sawtooth", "Noise"];
+
 /// フィルタ設定の順序。状態保存・オートメーションとの対応を固定する。
 pub const FILTER_TYPES: [FilterType; 7] = [
     FilterType::None,
@@ -403,6 +267,67 @@ define_parameters! {
     0x5049_5443, "Pitch", 200.0;
 }
 
+pub fn index(id: u32) -> Option<usize> {
+    IDS.iter().position(|&candidate| candidate == id)
+}
+
+/// 同じ種類の設定は全スロットで同じ単位・量子化を用いる。
+pub const fn control_kind(index: usize) -> usize {
+    match index {
+        PORTAMENTO => 1, // AHDSRと同じ時間軸。
+        45 | 48 => 31,
+        46 | 49 => 32,
+        47 | 50 => 33,
+        42..=44 => 42,
+        54 | 57 => 51,
+        55 | 58 => 52,
+        53 | 56 | 59 => 33,
+        61 | 62 => 60,
+        67 | 71 => 63,
+        68 | 72 => 64,
+        69 | 73 => 65,
+        66 | 70 | 74 => 33,
+        81 | 87 => 75,
+        82 | 88 => 76,
+        83 | 89 => 77,
+        84 | 90 => 78,
+        85 | 91 => 79,
+        80 | 86 | 92 => 33,
+        98 | 103 => 93,
+        99 | 104 => 94,
+        95 | 100 | 105 => 77,
+        96 | 101 | 106 => 79,
+        97 | 102 | 107 => 33,
+        109..=129 => match (index - 109) % 7 {
+            2 => 1,  // Attack: 既存の時間軸を共用する。
+            3 => 5,  // Release
+            6 => 33, // Mix
+            kind => 109 + kind,
+        },
+        _ => index,
+    }
+}
+
+pub fn is_time(index: usize) -> bool {
+    matches!(control_kind(index), 1 | 2 | 3 | 5 | 14 | 15 | 16 | 18)
+}
+
+pub fn is_volume(index: usize) -> bool {
+    matches!(index, 13 | 22 | 25 | 28)
+}
+
+pub fn is_waveform(index: usize) -> bool {
+    matches!(index, 0 | 23 | 26)
+}
+
+/// 変更点まで直前の値を保持するパラメーター。Cutoffは連続値だが補間しない。
+pub fn holds_between_points(index: usize) -> bool {
+    matches!(
+        index,
+        0 | 6 | 8 | 9 | 10 | 12 | 23 | 26 | 31 | 34 | 42..=45 | 48 | 51 | 54 | 57 | 60..=62 | 65 | 69 | 73 | 108 | PROGRAM_INDEX
+    )
+}
+
 /// 離散リストの表示順。連続値や数値ノブでは空のスライスを返す。
 pub fn choices(index: usize) -> &'static [&'static str] {
     if (42..=44).contains(&index) {
@@ -427,6 +352,9 @@ pub fn choices(index: usize) -> &'static [&'static str] {
         _ => &[],
     }
 }
+
+/// 時間軸の上端。0ms専用端点と、1ms〜10sの400区間。
+const TIME_TICKS: u32 = 401;
 
 /// ノブの整数tick上限。選択リストはchoicesの列挙番号を使う。
 pub fn max_tick(index: usize) -> u32 {
@@ -553,21 +481,6 @@ pub fn unit(index: usize) -> &'static str {
     }
 }
 
-/// 時間軸の上端。0ms専用端点と、1ms〜10sの400区間。
-const TIME_TICKS: u32 = 401;
-pub fn index(id: u32) -> Option<usize> {
-    IDS.iter().position(|&candidate| candidate == id)
-}
-pub fn is_time(index: usize) -> bool {
-    matches!(control_kind(index), 1 | 2 | 3 | 5 | 14 | 15 | 16 | 18)
-}
-/// 変更点まで直前の値を保持するパラメーター。Cutoffは連続値だが補間しない。
-pub fn holds_between_points(index: usize) -> bool {
-    matches!(
-        index,
-        0 | 6 | 8 | 9 | 10 | 12 | 23 | 26 | 31 | 34 | 42..=45 | 48 | 51 | 54 | 57 | 60..=62 | 65 | 69 | 73 | 108 | PROGRAM_INDEX
-    )
-}
 /// GUIの整数tickを実単位へ換算する。時間0..=401、sustain/detune/width 0..=100、unison 0..=6、polyphony 0..=31、cutoff 0..=1200、resonance 0..=950、volume 0..=720（0は−∞）、cutoff amount 0..=960、pan 0..=200、tune 0..=480。
 pub fn tick_to_plain(index: usize, tick: u32) -> f64 {
     let index = control_kind(index);
@@ -804,127 +717,6 @@ pub fn canonical(index: usize, value: f64) -> f64 {
     }
 }
 
-/// ホストが列挙中の1項目だけでも初期値を取得できる。
-pub fn default_normalized(index: usize) -> f64 {
-    to_normalized(index, DEFAULT_PLAIN[index])
-}
-
-pub fn defaults() -> [f64; COUNT] {
-    std::array::from_fn(default_normalized)
-}
-
-pub fn eq(values: &[f64; COUNT]) -> crate::eq::EqParameters {
-    crate::eq::EqParameters {
-        enabled: to_plain(34, values[34]) != 0.0,
-        frequencies_hz: [35, 37, 40].map(|i| to_plain(i, values[i])),
-        gains_db: [36, 38, 41].map(|i| to_plain(i, values[i])),
-        mid_q: to_plain(39, values[39]),
-    }
-}
-
-pub fn distortion(values: &[f64; COUNT], slot: usize) -> DistortionParameters {
-    let [_, clipper, gain, mix, ..] = EFFECT_SLOTS[slot];
-    DistortionParameters {
-        clipper: CLIPPER_TYPES[plain_for::<31>(values[clipper]) as usize],
-        gain: 10.0_f64.powf(plain_for::<32>(values[gain]) / 20.0),
-        mix: values[mix],
-    }
-}
-
-pub fn delay(values: &[f64; COUNT], slot: usize) -> crate::delay::DelayParameters {
-    let [_, _, _, _, beat, feedback, mix, stereo, ..] = EFFECT_SLOTS[slot];
-    crate::delay::DelayParameters {
-        division: plain_for::<51>(values[beat]) as usize,
-        stereo: DELAY_STEREO_MODES[plain_for::<60>(values[stereo]) as usize],
-        feedback: values[feedback],
-        mix: values[mix],
-    }
-}
-
-pub fn reverb(values: &[f64; COUNT], slot: usize) -> crate::reverb::ReverbParameters {
-    let [_, _, _, _, _, _, _, _, decay, damping, size, mix, ..] = EFFECT_SLOTS[slot];
-    crate::reverb::ReverbParameters {
-        decay_seconds: plain_for::<63>(values[decay]),
-        damping_hz: plain_for::<64>(values[damping]),
-        size: plain_for::<65>(values[size]) / 100.0,
-        mix: values[mix],
-    }
-}
-
-pub fn chorus(values: &[f64; COUNT], slot: usize) -> crate::chorus::ChorusParameters {
-    let [time, depth, rate, detune, feedback, mix] =
-        [12, 13, 14, 15, 16, 17].map(|i| EFFECT_SLOTS[slot][i]);
-    crate::chorus::ChorusParameters {
-        time_ms: plain_for::<75>(values[time]),
-        depth_ms: plain_for::<76>(values[depth]),
-        rate_hz: plain_for::<77>(values[rate]),
-        detune: plain_for::<78>(values[detune]),
-        feedback: plain_for::<79>(values[feedback]) / 100.0,
-        mix: values[mix],
-    }
-}
-
-pub fn phaser(values: &[f64; COUNT], slot: usize) -> crate::phaser::PhaserParameters {
-    let [center, depth, rate, feedback, mix] = [18, 19, 20, 21, 22].map(|i| EFFECT_SLOTS[slot][i]);
-    crate::phaser::PhaserParameters {
-        center_hz: plain_for::<93>(values[center]),
-        depth_cents: plain_for::<94>(values[depth]),
-        rate_hz: plain_for::<95>(values[rate]),
-        feedback: plain_for::<96>(values[feedback]) / 100.0,
-        mix: values[mix],
-    }
-}
-
-pub fn compressor(values: &[f64; COUNT], slot: usize) -> crate::compressor::CompressorParameters {
-    let [.., threshold, ratio, attack, release, knee, makeup, mix] = EFFECT_SLOTS[slot];
-    crate::compressor::CompressorParameters {
-        threshold_db: plain_for::<109>(values[threshold]),
-        ratio: plain_for::<110>(values[ratio]),
-        attack_ms: plain_for::<111>(values[attack]),
-        release_ms: plain_for::<112>(values[release]),
-        knee_db: plain_for::<113>(values[knee]),
-        makeup_db: plain_for::<114>(values[makeup]),
-        mix: values[mix],
-    }
-}
-
-pub fn envelope(values: &[f64; COUNT], first: usize) -> EnvelopeParameters {
-    EnvelopeParameters {
-        attack_ms: to_plain(first, values[first]),
-        hold_ms: to_plain(first + 1, values[first + 1]),
-        decay_ms: to_plain(first + 2, values[first + 2]),
-        sustain: values[first + 3],
-        release_ms: to_plain(first + 4, values[first + 4]),
-    }
-}
-
-/// UI/音声スレッド間で受け渡す、検証済みの正規化値。オーディオ側でロックしない。
-pub struct SharedParameters {
-    /// 要素順はIDSと同じ。値ごとの更新はatomicで、表示更新はDSPへ再通知しない。
-    values: [AtomicU64; COUNT],
-}
-impl SharedParameters {
-    pub fn new(initial: &[f64; COUNT]) -> Self {
-        Self {
-            values: std::array::from_fn(|i| AtomicU64::new(initial[i].to_bits())),
-        }
-    }
-    pub fn get(&self, index: usize) -> f64 {
-        f64::from_bits(self.values[index].load(Ordering::Relaxed))
-    }
-    pub fn set(&self, index: usize, value: f64) {
-        self.values[index].store(canonical(index, value).to_bits(), Ordering::Relaxed);
-    }
-    pub fn snapshot(&self) -> [f64; COUNT] {
-        std::array::from_fn(|i| self.get(i))
-    }
-    pub fn store(&self, values: [f64; COUNT]) {
-        for (i, value) in values.into_iter().enumerate() {
-            self.set(i, value);
-        }
-    }
-}
-
 pub fn waveform_index(waveform: Waveform) -> u32 {
     match waveform {
         Waveform::Sine => 0,
@@ -946,354 +738,64 @@ pub fn from_normalized(value: f64) -> Option<Waveform> {
         .then(|| WAVEFORMS[((value * 5.0) as usize).min(4)])
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// ホストが列挙中の1項目だけでも初期値を取得できる。
+pub fn default_normalized(index: usize) -> f64 {
+    to_normalized(index, DEFAULT_PLAIN[index])
+}
 
-    #[test]
-    fn voice_automation_is_detected_alongside_master_effects_and_eq() {
-        let mut post = automation::AutomationMask::default();
-        for i in [13, 108]
-            .into_iter()
-            .chain(34..=41)
-            .chain(EFFECT_SLOTS.into_iter().flatten())
-        {
-            post[i / 64] |= 1 << (i % 64);
-        }
-        assert!(!automation_affects_voices(post));
-        for i in 0..HOST_COUNT {
-            let mut mixed = post;
-            mixed[i / 64] |= 1 << (i % 64);
-            assert_eq!(automation_affects_voices(mixed), mixed != post, "index={i}");
+pub fn defaults() -> [f64; COUNT] {
+    std::array::from_fn(default_normalized)
+}
+
+/// 内蔵Sineの全設定。編集値から独立した固定の音色定義。
+pub fn sine_preset() -> [f64; COUNT] {
+    let mut plain = DEFAULT_PLAIN;
+    let envelope = [0.0, 0.0, 0.0, 1.0, 0.0];
+    plain[1..6].copy_from_slice(&envelope);
+    plain[14..19].copy_from_slice(&envelope);
+    plain[9] = f64::from(FilterType::None as u32);
+    std::array::from_fn(|i| to_normalized(i, plain[i]))
+}
+
+/// 隣接スロットの種類と全設定を交換する。ホストのIDは移動しない。
+pub fn swap_effects(values: &mut [f64; COUNT], first: usize) {
+    for (a, b) in EFFECT_SLOTS[first].into_iter().zip(EFFECT_SLOTS[first + 1]) {
+        values.swap(a, b);
+    }
+}
+
+/// UI/音声スレッド間で受け渡す、検証済みの正規化値。オーディオ側でロックしない。
+pub struct SharedParameters {
+    /// 要素順はIDSと同じ。値ごとの更新はatomicで、表示更新はDSPへ再通知しない。
+    values: [AtomicU64; COUNT],
+}
+
+impl SharedParameters {
+    pub fn new(initial: &[f64; COUNT]) -> Self {
+        Self {
+            values: std::array::from_fn(|i| AtomicU64::new(initial[i].to_bits())),
         }
     }
 
-    #[test]
-    fn effect_fields_use_the_same_conversion_in_every_slot() {
-        for indices in &EFFECT_SLOTS[1..] {
-            for (&first, &other) in EFFECT_SLOTS[0].iter().zip(indices) {
-                assert_eq!(control_kind(first), control_kind(other));
-                for step in 0..=100 {
-                    let value = f64::from(step) / 100.0;
-                    assert_eq!(to_plain(first, value), to_plain(other, value));
-                }
-            }
-        }
+    pub fn get(&self, index: usize) -> f64 {
+        f64::from_bits(self.values[index].load(Ordering::Relaxed))
     }
 
-    #[test]
-    fn change_mask_preserves_float_comparison_and_range_membership() {
-        let mut values = [0.0; COUNT];
-        let mut previous = values;
-        for index in 0..COUNT {
-            for (a, b) in [
-                (0.0, -0.0),
-                (0.0, 0.5),
-                (0.5, 0.5),
-                (f64::NAN, f64::NAN),
-                (f64::INFINITY, f64::INFINITY),
-                (-0.5, 0.5),
-            ] {
-                values[index] = a;
-                previous[index] = b;
-                let changes = ParameterChanges::new(&values, &previous);
-                let mut candidates = [0; COUNT.div_ceil(64)];
-                candidates[index / 64] = 1 << (index % 64);
-                let selected = ParameterChanges::from_candidates(&values, &previous, candidates);
-                assert_eq!(changes.words(), selected.words());
-                for position in 0..COUNT {
-                    assert_eq!(changes.contains(position), index == position && a != b);
-                }
-                if cfg!(miri) {
-                    // Miriでは全SIMD laneの読出しを上で検査し、全範囲の総当たりは通常テストで行う。
-                    assert_eq!(changes.any(0, COUNT), a != b);
-                    continue;
-                }
-                for first in 0..COUNT {
-                    for end in first + 1..=COUNT {
-                        assert_eq!(
-                            changes.any(first, end),
-                            (first..end).contains(&index) && a != b
-                        );
-                    }
-                }
-            }
-            values[index] = 0.0;
-            previous[index] = 0.0;
-        }
+    pub fn set(&self, index: usize, value: f64) {
+        self.values[index].store(canonical(index, value).to_bits(), Ordering::Relaxed);
     }
 
-    #[test]
-    fn knob_values_increase_and_round_trip_with_exact_defaults() {
-        for (index, value) in defaults().into_iter().enumerate() {
-            if !choices(index).is_empty() {
-                continue;
-            }
-            let plain = to_plain(index, value);
-            let displayed = tick_to_plain(index, to_tick(index, value));
-            assert!(
-                plain == displayed || (plain - displayed).abs() < plain.abs().max(1.0) * 1e-12,
-                "default {index}: {plain} -> {displayed}"
-            );
-            let mut previous = f64::NEG_INFINITY;
-            for tick in 0..=max_tick(index) {
-                let plain = tick_to_plain(index, tick);
-                assert!(tick == 0 || plain > previous, "order {index}: {tick}");
-                assert_eq!(
-                    to_tick(index, to_normalized(index, plain)),
-                    tick,
-                    "round trip {index}"
-                );
-                previous = plain;
-            }
-        }
+    pub fn snapshot(&self) -> [f64; COUNT] {
+        std::array::from_fn(|i| self.get(i))
     }
 
-    #[test]
-    fn logarithmic_knobs_select_meaningful_values_and_round_host_updates() {
-        for (index, values) in [
-            (
-                35,
-                &[
-                    20.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 5000.0,
-                    10000.0, 20000.0,
-                ][..],
-            ),
-            (39, &[0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0][..]),
-            (63, &[0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0][..]),
-            (
-                64,
-                &[500.0, 1000.0, 2000.0, 5000.0, 6000.0, 10000.0, 20000.0][..],
-            ),
-            (93, &[100.0, 200.0, 500.0, 1000.0, 2000.0, 4000.0][..]),
-        ] {
-            for &plain in values {
-                let tick = to_tick(index, to_normalized(index, plain));
-                assert_eq!(tick_to_plain(index, tick), plain);
-            }
-            // ホストから届く連続値は対数軸上で最も近い整数tickへ表示する。
-            for tick in 0..max_tick(index) {
-                let low = tick_to_plain(index, tick);
-                let high = tick_to_plain(index, tick + 1);
-                for (fraction, expected) in [(0.49, tick), (0.51, tick + 1)] {
-                    let plain = low * (high / low).powf(fraction);
-                    assert_eq!(to_tick(index, to_normalized(index, plain)), expected);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn note_controls_use_envelope_time_axis_and_ten_cent_ticks() {
-        for tick in 0..=401 {
-            let time = tick_to_plain(PORTAMENTO, tick);
-            assert_eq!(time, tick_to_plain(1, tick));
-            assert_eq!(to_tick(PORTAMENTO, to_normalized(PORTAMENTO, time)), tick);
-        }
-        for tick in 0..=120 {
-            let cents = tick_to_plain(PITCH, tick);
-            assert!((cents - f64::from(tick) * 10.0).abs() < 1e-10);
-            assert_eq!(to_tick(PITCH, to_normalized(PITCH, cents)), tick);
-        }
-        assert!(!valid_plain(PITCH, -1.0));
-        assert!(!valid_plain(PITCH, 1201.0));
-        assert!(!valid_plain(PORTAMENTO, 10001.0));
-        assert_eq!(defaults()[PORTAMENTO], 0.0);
-        assert_eq!(to_plain(PITCH, defaults()[PITCH]), 200.0);
-        assert_eq!(to_plain(PITCH, sine_preset()[PITCH]), 200.0);
-    }
-
-    #[test]
-    fn controls_cover_all_steps_and_defaults() {
-        let values = defaults();
-        assert_eq!(to_plain(9, values[9]), 1.0);
-        assert_eq!(to_plain(10, values[10]), 4800.0);
-        assert_eq!(to_plain(11, values[11]), 1.0);
-        assert_eq!(to_plain(13, values[13]), 0.0);
-        assert_eq!(to_plain(19, values[19]), 0.0);
-        assert_eq!(to_plain(130, values[130]), 100.0);
-        assert_eq!(to_plain(131, values[131]), 0.0);
-        // 対数換算した正規化値は、演算の丸め誤差を許容して比較する。
-        for i in 0..5 {
-            assert!((values[14 + i] - values[1 + i]).abs() < 1e-12);
-        }
-        for (index, max) in [
-            (9, 6),
-            (10, 1200),
-            (11, 950),
-            (13, 720),
-            (22, 720),
-            (25, 720),
-            (28, 720),
-            (24, 480),
-            (27, 480),
-            (19, 960),
-            (20, 100),
-            (21, 200),
-            (29, 200),
-            (30, 200),
-            (31, 1),
-            (32, 480),
-            (33, 100),
-        ] {
-            for tick in 0..=max {
-                let plain = tick_to_plain(index, tick);
-                let normalized = to_normalized(index, plain);
-                assert!(valid_plain(index, plain));
-                assert!(
-                    to_plain(index, normalized) == plain
-                        || (to_plain(index, normalized) - plain).abs() < 2e-12
-                );
-                assert_eq!((normalized * f64::from(max)).round() as u32, tick);
-                if choices(index).is_empty() {
-                    assert_eq!(max_tick(index), max);
-                    assert_eq!(to_tick(index, normalized), tick);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn delay_triplet_and_dotted_names_match_their_durations() {
-        for (name, samples_at_120_bpm) in [
-            ("1/16 T", 4000.0),
-            ("1/16 D", 9000.0),
-            ("1/2 T", 32000.0),
-            ("1/2 D", 72000.0),
-        ] {
-            let index = DELAY_BEATS.iter().position(|&label| label == name).unwrap();
-            for (slot, indices) in EFFECT_SLOTS.iter().enumerate() {
-                let mut values = defaults();
-                let time = indices[4];
-                values[time] = to_normalized(time, index as f64);
-                let p = delay(&values, slot);
-                assert_eq!(
-                    crate::delay::DIVISIONS[p.division] * 24000.0,
-                    samples_at_120_bpm
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn effect_ticks_round_trip_and_preset_bypasses() {
-        assert_eq!(sine_preset()[34], 0.0);
-        assert_eq!(defaults()[34], 0.0);
-        for index in 34..COUNT {
-            for tick in 0..=max_tick(index) {
-                let plain = tick_to_plain(index, tick);
-                assert!(valid_plain(index, plain), "{index}: {plain}");
-                let value = to_normalized(index, plain);
-                assert_eq!(to_tick(index, value), tick);
-                assert!((to_plain(index, value) - plain).abs() < 1e-8);
-            }
-        }
-    }
-
-    #[test]
-    fn volume_minimum_is_silence_and_next_tick_is_minus_59_9_db() {
-        for index in [13, 22, 25, 28] {
-            assert_eq!(to_normalized(index, -60.0), 0.0);
-            assert_eq!(to_plain(index, 0.0), f64::NEG_INFINITY);
-            assert_eq!(tick_to_plain(index, 0), f64::NEG_INFINITY);
-            assert_eq!(tick_to_plain(index, 1), -59.9);
-            assert_eq!(tick_to_plain(index, 600), 0.0);
-            assert_eq!(tick_to_plain(index, 720), 12.0);
-            assert_eq!(10.0_f64.powf(to_plain(index, 0.0) / 20.0), 0.0);
-        }
-    }
-
-    #[test]
-    fn waveform_values_round_trip_and_reject_invalid_values() {
-        for (index, waveform) in WAVEFORMS.into_iter().enumerate() {
-            assert_eq!(waveform_index(waveform) as usize, index);
-            assert_eq!(from_normalized(normalized(waveform)), Some(waveform));
-        }
-        for (value, expected) in [
-            (0.199, Waveform::Sine),
-            (0.2, Waveform::Triangle),
-            (0.4, Waveform::Square),
-            (0.6, Waveform::Sawtooth),
-            (0.8, Waveform::Noise),
-            (1.0, Waveform::Noise),
-        ] {
-            assert_eq!(from_normalized(value), Some(expected));
-        }
-        for value in [-1.0, 1.1, f64::NAN, f64::INFINITY] {
-            assert_eq!(from_normalized(value), None);
-        }
-    }
-
-    #[test]
-    fn unison_and_detune_integer_controls_round_trip() {
-        for tick in 0..=6 {
-            let plain = tick_to_plain(6, tick);
-            let normalized = to_normalized(6, plain);
-            assert_eq!(plain, f64::from(tick + 1));
-            assert_eq!(to_plain(6, normalized), plain);
-            assert!((canonical(6, normalized) - normalized).abs() < 1e-12);
-        }
-        for tick in 0..=100 {
-            let plain = tick_to_plain(7, tick);
-            assert!((to_plain(7, to_normalized(7, plain)) - f64::from(tick)).abs() < 1e-12);
-        }
-    }
-
-    #[test]
-    fn polyphony_integer_control_round_trips_all_values() {
-        for tick in 0..=31 {
-            let plain = tick_to_plain(8, tick);
-            let normalized = to_normalized(8, plain);
-            assert_eq!(plain, f64::from(tick + 1));
-            assert_eq!(to_plain(8, normalized), plain);
-            assert!((canonical(8, normalized) - normalized).abs() < 1e-12);
-        }
-    }
-
-    #[test]
-    fn time_axes_have_zero_endpoint_and_one_decade_per_hundred_ticks() {
-        for i in [1, 2, 3, 5, 14, 15, 16, 18] {
-            for (tick, ms) in [
-                (0.0, 0.0),
-                (1.0, 1.0),
-                (101.0, 10.0),
-                (201.0, 100.0),
-                (301.0, 1000.0),
-            ] {
-                assert!((to_plain(i, tick / f64::from(TIME_TICKS)) - ms).abs() < 1e-10);
-                assert!((to_normalized(i, ms) * f64::from(TIME_TICKS) - tick).abs() < 1e-10);
-            }
-            assert_eq!(to_plain(i, 1.0), 10000.0);
-            // GUIで選べる全tickの往復変換・単調性・100tickごとの倍率を確認。
-            let mut previous = -1.0;
-            for tick in 0..=TIME_TICKS {
-                let normalized = f64::from(tick) / f64::from(TIME_TICKS);
-                let ms = tick_to_plain(i, tick);
-                assert_eq!(to_tick(i, to_normalized(i, ms)), tick);
-                assert!(ms > previous && ms <= 10000.0);
-                assert!((to_normalized(i, ms) - normalized).abs() < 1e-12);
-                assert!(ms == 0.0 || (to_plain(i, to_normalized(i, ms)) / ms - 1.0).abs() < 1e-12);
-                if tick > 100 {
-                    let earlier = to_plain(i, f64::from(tick - 100) / f64::from(TIME_TICKS));
-                    assert!((ms / earlier - 10.0).abs() < 1e-12);
-                }
-                previous = ms;
-            }
-            assert_eq!(tick_to_plain(i, 0), 0.0);
-            for (tick, ms) in [(1, 1.0), (101, 10.0), (201, 100.0), (301, 1000.0)] {
-                assert!((tick_to_plain(i, tick) / ms - 1.0).abs() < 1e-12);
-            }
-            assert_eq!(tick_to_plain(i, 401), 10000.0);
-            assert_eq!(max_tick(i), 401);
-            assert_eq!(to_tick(i, 1.0), 401);
-            // ホストの連続オートメーションは0〜1ms区間も線形で扱う。
-            assert!((to_plain(i, to_normalized(i, 0.5)) - 0.5).abs() < 1e-12);
-        }
-        assert_eq!(to_plain(4, 0.35), 0.35);
-        assert_eq!(to_normalized(4, 0.35), 0.35);
-        for tick in 0..=100 {
-            let value = tick_to_plain(4, tick);
-            assert_eq!((to_normalized(4, value) * 100.0).round() as u32, tick);
+    pub fn store(&self, values: [f64; COUNT]) {
+        for (i, value) in values.into_iter().enumerate() {
+            self.set(i, value);
         }
     }
 }
+
+#[cfg(test)]
+#[path = "parameters/tests.rs"]
+mod tests;

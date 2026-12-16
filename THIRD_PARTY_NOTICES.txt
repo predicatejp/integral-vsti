@@ -4,7 +4,8 @@ VST3 interface definitions
 
 The ABI types, interface identifiers and virtual method layouts in src/abi.rs
 are adapted from the official Steinberg VST3 SDK 3.8.1 headers. Their use by
-src/lib.rs, src/plugin.rs, src/gui.rs and src/host.rs implements those interfaces directly in Rust.
+src/lib.rs, src/plugin.rs, src/plugin/, src/gui.rs and src/host.rs implements
+those interfaces directly in Rust.
 tests/abi-smoke.cpp uses the official headers for independent ABI validation.
 
 SDK revision: 3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96
