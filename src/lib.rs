@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Yusuke Oda
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! 最大32オシレータによる多声音VST3音源。公開するABIの実装はすべてRustで完結する。
+//! 各3発振器を持つ最大32 Voiceの多声音VST3音源。公開するABIの実装はすべてRustで完結する。
 
 #[cfg(not(all(
     target_arch = "x86_64",
@@ -9,30 +9,37 @@
 )))]
 compile_error!("対応対象はLinux x86_64とWindows x86_64 MSVCです");
 
+// VST3 の公開インターフェースと実行環境
 mod abi;
-mod chorus;
-mod compressor;
 mod cpu;
-mod delay;
-mod distortion;
-mod editor;
-mod effects;
-mod envelope;
-mod eq;
-mod filter;
 mod float_mode;
-mod gui;
 mod host;
-mod limiter;
-mod oscillator;
-mod parameters;
-mod phaser;
 mod plugin;
+
+// 操作画面とホスト・音源が共有する設定
+mod editor;
+mod gui;
+mod parameters;
+
+// ノートの割り当てと Voice ごとの音声生成
+mod envelope;
+mod filter;
+mod oscillator;
 mod random;
-mod reverb;
 mod synth;
 mod voice;
 mod volume;
+
+// 全 Voice 合成後の処理
+mod chorus;
+mod compressor;
+mod delay;
+mod distortion;
+mod effects;
+mod eq;
+mod limiter;
+mod phaser;
+mod reverb;
 
 use abi::*;
 use std::ptr;

@@ -144,7 +144,7 @@ fn take_shapes(context: &Context, layer: LayerId, from: usize, into: &mut Vec<Cl
 impl Editor {
     pub(super) fn engraved_line(&self, painter: &Painter, start: egui::Pos2, end: egui::Pos2) {
         self.fixed(painter, Layer::Base, |painter| {
-            super::engraved_line(painter, start, end)
+            engraved_line(painter, start, end)
         });
     }
     pub(super) fn fixed(&self, painter: &Painter, layer: Layer, draw: impl FnOnce(&Painter)) {
@@ -166,4 +166,25 @@ impl Editor {
         );
         result
     }
+}
+
+/// 金属の溝。左上の暗部と右下の反射光を各1物理pxで描く。
+fn engraved_line(painter: &egui::Painter, start: egui::Pos2, end: egui::Pos2) {
+    let scale = painter.ctx().pixels_per_point();
+    let pixel = 1.0 / scale;
+    let points = [start, end]
+        .map(|p| ((p.to_vec2() * scale).floor() + egui::vec2(0.5, 0.5)).to_pos2() / scale);
+    let light_offset = if start.x == end.x {
+        egui::vec2(pixel, 0.0)
+    } else {
+        egui::vec2(0.0, pixel)
+    };
+    painter.line_segment(
+        points,
+        egui::Stroke::new(pixel, egui::Color32::from_black_alpha(140)),
+    );
+    painter.line_segment(
+        points.map(|p| p + light_offset),
+        egui::Stroke::new(pixel, egui::Color32::from_white_alpha(210)),
+    );
 }
